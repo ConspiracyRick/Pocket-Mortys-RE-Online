@@ -89,6 +89,8 @@ const routes: [string, string, Handler][] = [
   ["POST", "/pm/session/gacha", pm.gachaPull],
   ["POST", "/pm/session/battle/wild_morty", pm.battleWild],
   ["POST", "/pm/session/battle/bot", pm.battleBot],
+  ["POST", "/pm/session/emote/room", pm.emoteRoom],
+  ["POST", "/pm/session/emote/p2p", pm.emoteP2p],
   ["POST", "/pm/session/battle/ready", pm.battleReady],
   ["POST", "/pm/session/battle/move", pm.battleMove],
   ["POST", "/pm/session/battle/events", pm.battleEvents],

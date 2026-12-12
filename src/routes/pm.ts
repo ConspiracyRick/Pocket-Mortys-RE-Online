@@ -330,6 +330,34 @@ export async function roomUsers(ctx: Ctx): Promise<Response> {
   });
 }
 
+// World emotes (MPWorldEmoteBarUI's buttons; MPEmoteDefs.p2pEmoteIds are the same ids).
+const MP_EMOTES = ["battle", "friend", "thumbsUp", "thumbsDo", "peace", "poop"];
+
+// POST /pm/session/emote/room {session_id, emote}: everyone else in the player's room gets the event emote_room
+// {player_id, emote}. Unknown emotes and players outside a room are ignored ({}), like the original's fire-and-forget.
+export async function emoteRoom(ctx: Ctx): Promise<Response> {
+  const { user, b, sessionId } = await requireSession(ctx);
+  const emote = typeof b.emote === "string" ? b.emote : "";
+  if (!MP_EMOTES.includes(emote)) return json({});
+  const me = await ctx.env.DB.prepare("SELECT world_id FROM pm_sessions WHERE session_id = ?").bind(sessionId).first<{ world_id: string | null }>();
+  if (!me?.world_id) return json({});
+  const others = (await ctx.env.DB.prepare("SELECT DISTINCT user_id FROM pm_sessions WHERE world_id = ? AND user_id != ? AND last_ping > ?")
+    .bind(me.world_id, user.id, now() - ROOM_ACTIVE).all<{ user_id: string }>()).results ?? [];
+  for (const o of others) await queueEvent(ctx.env, o.user_id, "emote_room", { player_id: user.id, emote });
+  return json({});
+}
+
+// POST /pm/session/emote/p2p {session_id, player_id, emote}: one player (a battle opponent) gets emote_p2p.
+export async function emoteP2p(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const emote = typeof b.emote === "string" ? b.emote : "";
+  const to = typeof b.player_id === "string" ? b.player_id : "";
+  if (!MP_EMOTES.includes(emote) || !to || to === user.id) return json({});
+  const there = await ctx.env.DB.prepare("SELECT 1 AS ok FROM pm_sessions WHERE user_id = ? AND last_ping > ?").bind(to, now() - ROOM_ACTIVE).first();
+  if (there) await queueEvent(ctx.env, to, "emote_p2p", { player_id: user.id, emote });
+  return json({});
+}
+
 // Bot trainers per world room (port design; the original's bots and their walking paths came from its servers).
 // Up to BOT_MAX on walked tiles away from players and other nodes, with a name, an avatar, a level near the player
 // who was there when it appeared, and a team of 1-3 Mortys (species fixed; levels set at the battle's start).

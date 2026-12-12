@@ -324,6 +324,15 @@ if (tr2.outcome === "CONTINUE") {
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM owned_mortys WHERE user_id = ?").get(uid).n, owned0 + 1);
   assert.equal((await post("/pm/session/room-users", { session_id: sid })).wild_morties.find((w) => w.wild_morty_id === wild2.wild_morty_id), undefined);
 }
+// world emotes reach the others in the room
+await post("/pm/session/battle/events", { session_id: sid2 });
+assert.deepEqual(await post("/pm/session/emote/room", { session_id: sid, emote: "poop" }), { status: 200 });
+await post("/pm/session/emote/room", { session_id: sid, emote: "nope" });
+const em = (await post("/pm/session/battle/events", { session_id: sid2 })).events.filter((e) => e.event === "emote_room");
+assert.equal(em.length, 1);
+assert.equal(em[0].data.emote, "poop");
+assert.equal(em[0].data.player_id, uid);
+assert.equal((await post("/pm/session/battle/events", { session_id: sid })).events.filter((e) => e.event === "emote_room").length, 0);
 // bot trainers: in the room, battle until one side is out, the bot leaves when beaten
 sqlite.prepare("UPDATE owned_mortys SET data = json_set(data, '$.hp', json_extract(data, '$.hp_stat')) WHERE user_id = ? AND json_extract(data, '$.hp_stat') IS NOT NULL").run(uid);
 const bots = (await post("/pm/session/room-users", { session_id: sid })).bots;
@@ -360,7 +369,7 @@ const botAfter = (await post("/pm/session/room-users", { session_id: sid })).bot
 if (out3 === "WIN") assert.equal(botAfter, undefined); else assert.equal(botAfter.state, "WORLD");
 assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
-step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, link, heal, buy-item, use-item, shiny potion");
+step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, link, heal, buy-item, use-item, shiny potion");
 
 assert.equal((await get("/nope")).status, 404);
 assert.equal((await get("/user/login")).status, 405); step("404 / 405");
