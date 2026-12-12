@@ -227,6 +227,12 @@ assert.equal(pdl.owned_morties.find((m) => m.owned_morty_id === hu2.ids[0]).is_l
 await post("/pm/session/owned_morties/lock", { session_id: sid, owned_morty_id: hu2.ids[0], is_locked: false });
 assert.ok((await post("/pm/session/owned_morties/attempt-release-multiple", { session_id: sid, owned_morty_ids: [hu2.ids[0]] })).decks);
 assert.ok((await post("/pm/session/owned_morties/release-multiple", { session_id: sid, owned_morty_ids: [hu2.ids[0]] })).decks);
+// daycare Withdraw: deck 0 (holds hu) can be made active again; a deck the player doesn't own can't
+const sa = await post("/pm/session/deck/set-active", { session_id: sid, deck_id: 0 });
+assert.equal(sa.active_deck_id, 0);
+assert.ok(Array.isArray(sa.decks));
+assert.equal((await post("/pm/session/deck/set-active", { session_id: sid, deck_id: 7 })).error.code, "DECK_ID_INVALID");
+assert.equal((await post("/pm/session/deck/set-active", { session_id: sid, deck_id: "x" })).error.code, "DECK_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item, use-item, shiny potion");
 

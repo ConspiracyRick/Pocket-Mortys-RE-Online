@@ -548,3 +548,28 @@ export async function releaseMortys(ctx: Ctx): Promise<Response> {
   await ctx.env.DB.batch(stmts);
   return json(await deckState(ctx.env, user.id));
 }
+
+// POST /pm/session/deck/set-active {session_id, deck_id} -> PlayerSetActiveDeckResponse {active_deck_id, decks}:
+// the daycare's Withdraw. eSetActiveDeckError DECK_ID_INVALID for a deck the player doesn't own, FAILED for an
+// empty deck or one whose Mortys have all fainted (a Morty without hp in its data counts as alive).
+export async function setActiveDeck(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const slot = Number(b.deck_id);
+  if (!Number.isInteger(slot) || slot < 0) return pmError("DECK_ID_INVALID");
+  const deck = await ctx.env.DB.prepare("SELECT morty_ids FROM decks WHERE user_id = ? AND slot = ?").bind(user.id, slot).first<{ morty_ids: string }>();
+  if (!deck) return pmError("DECK_ID_INVALID");
+  const ids = (safeJson(deck.morty_ids, []) as unknown[]).filter((x): x is string => typeof x === "string");
+  if (ids.length === 0) return pmError("FAILED");
+  const rows = await ctx.env.DB.prepare(`SELECT data FROM owned_mortys WHERE user_id = ? AND id IN (${ids.map(() => "?").join(",")})`)
+    .bind(user.id, ...ids).all<{ data: string }>();
+  const alive = (rows.results ?? []).some((r) => {
+    const d = safeJson(r.data, {}) as { hp?: unknown };
+    return typeof d.hp !== "number" || d.hp > 0;
+  });
+  if (!alive) return pmError("FAILED");
+  await ctx.env.DB.batch([
+    ctx.env.DB.prepare("UPDATE decks SET is_active = 0 WHERE user_id = ?").bind(user.id),
+    ctx.env.DB.prepare("UPDATE decks SET is_active = 1 WHERE user_id = ? AND slot = ?").bind(user.id, slot),
+  ]);
+  return json(await deckState(ctx.env, user.id));
+}
