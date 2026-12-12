@@ -206,7 +206,12 @@ assert.equal((await post("/pm/session/buy-item", { session_id: sid, item_id: "It
 const pd2 = await post("/pm/session/player-details", { session_id: sid });
 assert.equal(pd2.owned_morties[0].hp, 40); assert.equal(pd2.streak, 0);
 assert.deepEqual(pd2.owned_items, [{ item_id: "ItemSerum", quantity: 2 }]);
-step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item");
+assert.equal((await post("/pm/session/use-item", { session_id: sid, owned_morty_id: hu.ids[0], item_id: "ItemSerum" })).error.code, "FAILED"); // full HP
+assert.equal((await post("/pm/session/use-item", { session_id: sid, owned_morty_id: hu.ids[0], item_id: "ItemPoisonCure" })).error.code, "FAILED"); // none owned
+const hu2 = await post("/session/owned_morties/upload", { mortys: [{ mortyId: "MortyDefault", level: 5, data: { hp: 5, hp_stat: 40 } }] }, tk.token);
+const ui = await post("/pm/session/use-item", { session_id: sid, owned_morty_id: hu2.ids[0], item_id: "ItemSerum" });
+assert.deepEqual([ui.is_success, ui.owned_morties[0].hp, ui.owned_items[0].quantity], [true, 25, 1]);
+step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item, use-item");
 
 assert.equal((await get("/nope")).status, 404);
 assert.equal((await get("/user/login")).status, 405); step("404 / 405");

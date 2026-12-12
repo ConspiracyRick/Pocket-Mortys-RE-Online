@@ -366,3 +366,90 @@ export async function buyItem(ctx: Ctx): Promise<Response> {
   const row = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?").bind(user.id, itemId).first<{ quantity: number }>();
   return json({ coins: after?.coins ?? 0, coupons: after?.coupons ?? 0, result: { item_id: itemId, quantity: row?.quantity ?? quantity } });
 }
+
+// Items usable on an owned Morty outside battle (mpdata ItemInfo use_world + use_self). effect_type and effect_stat
+// come from mpdata; the amounts from the v2.41.0 spdata ItemInfo, as the campaign uses them (RestoreHP: HP,
+// 0 = full; Revive and RestorePP: percent of the maximum).
+const MP_USE_ITEMS: Record<string, { effect: string; stat?: string; value: number }> = {
+  ItemSerum: { effect: "RestoreHP", value: 20 },
+  ItemGreatSerum: { effect: "RestoreHP", value: 50 },
+  ItemSensationalSerum: { effect: "RestoreHP", value: 200 },
+  ItemPureSerum: { effect: "RestoreHP", value: 0 },
+  ItemHalzinger: { effect: "Revive", value: 50 },
+  ItemPureHalzinger: { effect: "Revive", value: 100 },
+  ItemPoisonCure: { effect: "Cure", stat: "Poison", value: 0 },
+  ItemParalysisCure: { effect: "Cure", stat: "Paralysis", value: 0 },
+  ItemFullRecover: { effect: "Cure", stat: "All", value: 0 },
+  ItemPlutonicRock: { effect: "RestorePP", value: 50 },
+  ItemPurePlutonicRock: { effect: "RestorePP", value: 100 },
+};
+
+// Applies one item to a Morty's data blob; returns false when it would do nothing (the campaign's
+// ItemDefs.CanApplyItemToMorty rules: no healing a fainted or full Morty, no reviving a live one, ...).
+// The server can only judge HP when the data carries hp and hp_stat, and PP when attacks carry pp and pp_stat.
+function applyItem(d: any, item: { effect: string; stat?: string; value: number }): boolean {
+  const hp = typeof d.hp === "number" ? d.hp : undefined;
+  const max = typeof d.hp_stat === "number" ? d.hp_stat : undefined;
+  if (hp === undefined || max === undefined) return false;
+  const attacks: any[] = Array.isArray(d.owned_attacks) ? d.owned_attacks.filter((a: any) => a && typeof a.pp === "number" && typeof a.pp_stat === "number") : [];
+  switch (item.effect) {
+    case "RestoreHP":
+      if (hp < 1 || hp >= max) return false;
+      d.hp = Math.min(max, hp + (item.value < 1 ? max : item.value));
+      return true;
+    case "Revive":
+      if (hp >= 1) return false;
+      d.hp = Math.max(1, Math.floor(item.value * (max / 100)));
+      return true;
+    case "Cure":
+      if (hp < 1) return false;
+      if (item.stat === "All") {
+        if (hp >= max && !d.is_poisoned && !d.is_paralysed) return false;
+        d.hp = max; d.is_poisoned = false; d.is_paralysed = false;
+        return true;
+      }
+      if (item.stat === "Poison") { if (!d.is_poisoned) return false; d.is_poisoned = false; return true; }
+      if (item.stat === "Paralysis") { if (!d.is_paralysed) return false; d.is_paralysed = false; return true; }
+      return false;
+    case "RestorePP":
+      if (hp < 1 || !attacks.some((a) => a.pp < a.pp_stat)) return false;
+      for (const a of attacks) a.pp = Math.max(0, Math.min(a.pp_stat, a.pp + Math.floor(a.pp_stat * (item.value / 100))));
+      return true;
+  }
+  return false;
+}
+
+// POST /pm/session/use-item {session_id, owned_morty_id, item_id} -> PlayerUseItemResponse {owned_morty_id,
+// item_id, is_success, effect_value, owned_morties: [the Morty], owned_items: [the item's new count],
+// attacks_to_learn: []}. eUseItemError FAILED when the Morty or item isn't owned or the item would do nothing.
+export async function useItem(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const itemId = typeof b.item_id === "string" ? b.item_id : "";
+  const mortyId = typeof b.owned_morty_id === "string" ? b.owned_morty_id : "";
+  const item = Object.prototype.hasOwnProperty.call(MP_USE_ITEMS, itemId) ? MP_USE_ITEMS[itemId] : undefined;
+  if (!item || !mortyId) return pmError("FAILED");
+  const have = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?")
+    .bind(user.id, itemId).first<{ quantity: number }>();
+  if (!have || have.quantity < 1) return pmError("FAILED");
+  const m = await ctx.env.DB.prepare("SELECT id, morty_id, level, xp, data, locked FROM owned_mortys WHERE id = ? AND user_id = ?")
+    .bind(mortyId, user.id).first<OwnedMortyRow>();
+  if (!m || m.locked) return pmError("FAILED");
+  const d = safeJson(m.data);
+  if (!applyItem(d, item)) return pmError("FAILED");
+  m.data = JSON.stringify(d);
+  // The quantity check is repeated in the UPDATE so the same item can't be spent twice.
+  const [spent] = await ctx.env.DB.batch([
+    ctx.env.DB.prepare("UPDATE pm_items SET quantity = quantity - 1 WHERE user_id = ? AND item_id = ? AND quantity > 0").bind(user.id, itemId),
+  ]);
+  if (!spent.meta.changes) return pmError("FAILED");
+  await ctx.env.DB.prepare("UPDATE owned_mortys SET data = ? WHERE id = ? AND user_id = ? AND locked = 0").bind(m.data, m.id, user.id).run();
+  return json({
+    owned_morty_id: m.id,
+    item_id: itemId,
+    is_success: true,
+    effect_value: item.value,
+    owned_morties: [ownedMortyDict(m)],
+    owned_items: [{ item_id: itemId, quantity: have.quantity - 1 }],
+    attacks_to_learn: [],
+  });
+}
