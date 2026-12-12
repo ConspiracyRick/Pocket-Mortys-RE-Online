@@ -264,7 +264,7 @@ await post("/pm/session/battle/events", { session_id: sid });
 for (let x = 100; x < 110; x++) for (let z = 100; z < 105; z++) await post("/pm/session/position", { session_id: sid, x, z, direction: "UP" });
 const wilds = (await post("/pm/session/room-users", { session_id: sid })).wild_morties;
 assert.equal(wilds.length, 6);
-assert.ok(wilds.every((w) => w.wild_morty_id.startsWith("wild-") && w.state === "AVAILABLE"));
+assert.ok(wilds.every((w) => w.wild_morty_id.startsWith("wild-") && w.state === "WORLD"));
 assert.equal((await post("/pm/session/room-users", { session_id: sid })).wild_morties.length, 6);
 const wild = wilds[0];
 assert.ok(!(await post("/pm/session/battle/wild_morty", { session_id: sid, wild_morty_id: wild.wild_morty_id })).error);
@@ -295,7 +295,7 @@ for (let turn = 0; turn < 60 && ["CONTINUE", "FORCE_SWITCH"].includes(outcome); 
 }
 assert.ok(["WIN", "LOSE"].includes(outcome), outcome);
 const after = (await post("/pm/session/room-users", { session_id: sid })).wild_morties.find((w) => w.wild_morty_id === wild.wild_morty_id);
-if (outcome === "WIN") assert.equal(after, undefined); else assert.equal(after.state, "AVAILABLE");
+if (outcome === "WIN") assert.equal(after, undefined); else assert.equal(after.state, "WORLD");
 assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, link, heal, buy-item, use-item, shiny potion");

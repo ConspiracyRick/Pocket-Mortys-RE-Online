@@ -340,8 +340,9 @@ const WILD_BATTLE_TTL = 10 * 60;
 type WildRow = { id: string; morty_id: string; variant: number; x: number; z: number; state: string };
 
 function wildDict(w: WildRow): Record<string, unknown> {
-  return { wild_morty_id: w.id, morty_id: w.morty_id, variant: w.variant, state: w.state === "BATTLE" ? "BATTLE" : "AVAILABLE", type: "WILD_MORTY",
-    placement: { x: w.x, z: w.z }, x: w.x, z: w.z };
+  // MPOpponentData keys: player_id is the node's net id, morty_id the species, placement.coord its tile.
+  return { player_id: w.id, wild_morty_id: w.id, morty_id: w.morty_id, variant: w.variant, type: "WILD_MORTY",
+    state: w.state === "BATTLE" ? "BATTLE" : "WORLD", placement: { coord: [w.x, w.z], direction: "DOWN" }, x: w.x, z: w.z };
 }
 
 export async function wildMortys(env: Env, worldId: string): Promise<Record<string, unknown>[]> {
