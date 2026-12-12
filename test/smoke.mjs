@@ -363,6 +363,37 @@ assert.equal((await post("/pm/session/friend/list", { session_id: sid2 })).reque
 assert.ok(!(await post("/pm/session/friend/request", { session_id: sid2, player_id: uid })).error);
 assert.ok(!(await post("/pm/session/friend/request", { session_id: sid, player_id: uid2 })).error);
 assert.equal((await post("/pm/session/friend/list", { session_id: sid })).friends.length, 1);
+// trading between friends: list a Morty for a species, the friend offers one, accept -> they swap owners
+{
+  const ins = sqlite.prepare("INSERT INTO owned_mortys (id, user_id, morty_id, level, xp, data, created_at) VALUES (?, ?, ?, 5, 125, ?, 0)");
+  ins.run("tm-a", uid, "MortyDefault", JSON.stringify({ variant: 0, hp: 20, hp_stat: 20, owned_attacks: [{ attack_id: "AttackHit", pp: 10, pp_stat: 10 }] }));
+  ins.run("tm-b", uid2, "MortyDefault", JSON.stringify({ variant: 0 }));
+  ins.run("tm-c", uid2, "MortyDefault", JSON.stringify({ variant: 1 }));
+  const cfg = await post("/pm/trading/config", { session_id: sid });
+  assert.equal(cfg.max_trades, 3);
+  assert.equal((await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 0, is_free_trade: true })).error.code, "TRADE_REQUEST_MORTY_DOES_NOT_BELONG_TO_PLAYER");
+  const tr = await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-a", requested_morty_id: "MortyDefault", request_variant: 0, is_free_trade: true });
+  assert.equal(tr.trade.morty_trade_id, "tm-a"); assert.equal(tr.cooldown.trades, 1);
+  assert.equal((await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-a", requested_morty_id: "MortyDefault", request_variant: 0, is_free_trade: true })).error.code, "TRADE_MORTY_LOCKED");
+  const td2 = await post("/pm/trading/get-trades", { session_id: sid2, player_id: uid2 });
+  assert.equal(td2.trade_requests.length, 1); assert.ok(td2.trade_mortys.some((m) => m.net_id === "tm-a"));
+  assert.equal((await post("/pm/trading/offer-morty", { session_id: sid2, player_id: uid2, offered_morty_id: "tm-c", trade_request_id: tr.trade.trade_id })).error.code, "TRADE_MORTY_NOT_MATCH_CRITERIA");
+  const of = await post("/pm/trading/offer-morty", { session_id: sid2, player_id: uid2, offered_morty_id: "tm-b", trade_request_id: tr.trade.trade_id });
+  assert.equal(of.offer.morty_offer_id, "tm-b");
+  const td1 = await post("/pm/trading/get-trades", { session_id: sid, player_id: uid });
+  assert.equal(td1.trade_offers.length, 1); assert.equal(td1.trade_offers[0].request_user_name, name2);
+  assert.ok(!(await post("/pm/trading/offer-response", { session_id: sid, trade_request_id: tr.trade.trade_id, trade_offer_id: of.offer.trade_offer_id, request_accepted: true })).error);
+  assert.equal(sqlite.prepare("SELECT user_id FROM owned_mortys WHERE id = 'tm-a'").get().user_id, uid2);
+  assert.equal(sqlite.prepare("SELECT user_id FROM owned_mortys WHERE id = 'tm-b'").get().user_id, uid);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM owned_mortys WHERE locked = 1 AND id IN ('tm-a','tm-b')").get().n, 0);
+  const after = await post("/pm/trading/get-trades", { session_id: sid, player_id: uid });
+  assert.equal(after.trade_requests.length, 0); assert.equal(after.competed_trades.length, 1);
+  // cancel: the listed Morty is unlocked again
+  const tr2 = await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 1, is_free_trade: true });
+  assert.ok(!(await post("/pm/trading/cancel-trade", { session_id: sid, trade_id: tr2.trade.trade_id })).error);
+  assert.equal(sqlite.prepare("SELECT locked FROM owned_mortys WHERE id = 'tm-b'").get().locked, 0);
+  assert.equal((await post("/pm/trading/cancel-trade-offer", { session_id: sid2, trade_offer_id: "nope" })).error.code, "TRADE_NO_SUCH_OFFER");
+}
 // bot trainers: in the room, battle until one side is out, the bot leaves when beaten
 sqlite.prepare("UPDATE owned_mortys SET data = json_set(data, '$.hp', json_extract(data, '$.hp_stat')) WHERE user_id = ? AND json_extract(data, '$.hp_stat') IS NOT NULL").run(uid);
 const bots = (await post("/pm/session/room-users", { session_id: sid })).bots;
@@ -399,7 +430,7 @@ const botAfter = (await post("/pm/session/room-users", { session_id: sid })).bot
 if (out3 === "WIN") assert.equal(botAfter, undefined); else assert.equal(botAfter.state, "WORLD");
 assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
-step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, friends, link, heal, buy-item, use-item, shiny potion");
+step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, friends, trading, link, heal, buy-item, use-item, shiny potion");
 
 assert.equal((await get("/nope")).status, 404);
 assert.equal((await get("/user/login")).status, 405); step("404 / 405");

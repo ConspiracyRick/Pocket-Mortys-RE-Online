@@ -1457,3 +1457,228 @@ export async function friendRemove(ctx: Ctx): Promise<Response> {
   if (!a.meta.changes && !c.meta.changes) return pmError("PLAYER_ID_INVALID");
   return json({});
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Trading (NetworkFriendAPI's /trading/* calls). The original sent offer-response / cancel-trade /
+// cancel-trade-offer without a session id (its trading service had its own auth); the port's client adds
+// session_id to every call. Limits are the port's: TRADE_MAX_FREE free trade requests per
+// TRADE_COOLDOWN_MINUTES window, a premium (coupon) request when they're used up.
+const TRADE_PREMIUM_COST = 5;
+const TRADE_MAX_FREE = 3;
+const TRADE_COOLDOWN_MINUTES = 24 * 60;
+
+type TradeRow = { id: string; user_id: string; owned_morty_id: string; request_morty_id: string; request_variant: number; is_free_trade: number };
+type OfferRow = { id: string; trade_id: string; user_id: string; owned_morty_id: string };
+
+function tradeDict(t: TradeRow): Record<string, unknown> {
+  return { trade_id: t.id, player_id: t.user_id, morty_trade_id: t.owned_morty_id, morty_request: t.request_morty_id, request_variant: t.request_variant, is_free_trade: !!t.is_free_trade };
+}
+
+async function tradeCooldown(env: Env, userId: string): Promise<{ trades: number; expiry: string; windowStart: number }> {
+  const t = now();
+  const row = await env.DB.prepare("SELECT trades, window_start FROM pm_trade_cooldowns WHERE user_id = ?").bind(userId).first<{ trades: number; window_start: number }>();
+  const fresh = !row || row.window_start + TRADE_COOLDOWN_MINUTES * 60 <= t;
+  const start = fresh ? t : row!.window_start;
+  return { trades: fresh ? 0 : row!.trades, expiry: new Date((start + TRADE_COOLDOWN_MINUTES * 60) * 1000).toISOString(), windowStart: start };
+}
+
+// A Morty in the MPTradeMortyData shape (+ the attacks as MPTradeMortyAttackData, net_id = the Morty's).
+function tradeMortyDict(m: OwnedMortyRow): { morty: Record<string, unknown>; attacks: Record<string, unknown>[] } {
+  const d = safeJson(m.data);
+  const attacks = (Array.isArray(d.owned_attacks) ? d.owned_attacks : []).filter((a: any) => a && a.attack_id)
+    .map((a: any, i: number) => ({ net_id: m.id, attack_id: a.attack_id, position: typeof a.position === "number" ? a.position : i, pp: a.pp ?? 0, pp_stat: a.pp_stat ?? 0 }));
+  return {
+    morty: { net_id: m.id, morty_id: m.morty_id, xp: m.xp, level: m.level, level_confirmed: m.level, hp: d.hp ?? 0, hp_stat: d.hp_stat ?? 0,
+      attack_stat: d.attack_stat ?? 0, defence_stat: d.defence_stat ?? 0, speed_stat: d.speed_stat ?? 0, xp_lower: m.level ** 3, xp_upper: (m.level + 1) ** 3,
+      variant: d.variant ?? 0, owned_attacks: attacks },
+    attacks,
+  };
+}
+
+async function friendIds(env: Env, userId: string): Promise<string[]> {
+  const r = await env.DB.prepare("SELECT friend_id FROM pm_friends WHERE user_id = ? AND status = 'accepted'").bind(userId).all<{ friend_id: string }>();
+  return (r.results ?? []).map((x) => x.friend_id);
+}
+
+async function inAnyDeck(env: Env, userId: string, ownedId: string): Promise<boolean> {
+  return !!(await env.DB.prepare("SELECT 1 AS ok FROM decks WHERE user_id = ? AND EXISTS (SELECT 1 FROM json_each(decks.morty_ids) WHERE value = ?)").bind(userId, ownedId).first());
+}
+
+// POST /pm/trading/config -> TradeConfig {premium_trade_cost, max_trades, trade_cooldown_minutes}.
+export async function tradingConfig(ctx: Ctx): Promise<Response> {
+  await requireSession(ctx);
+  return json({ premium_trade_cost: TRADE_PREMIUM_COST, max_trades: TRADE_MAX_FREE, trade_cooldown_minutes: TRADE_COOLDOWN_MINUTES });
+}
+
+// POST /pm/trading/request-morty {session_id, player_id, owned_morty_id, requested_morty_id, request_variant,
+// is_free_trade} -> TradeRequestCreateResponse {trade, cooldown, coupons}. eSubmitTradeRequestError
+// TRADE_MORTY_LOCKED (locked, already listed or in a deck), TRADE_REQUEST_MORTY_DOES_NOT_BELONG_TO_PLAYER, FAILED
+// (unknown species, no free trade left, not enough coupons).
+export async function tradingRequestMorty(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const ownedId = typeof b.owned_morty_id === "string" ? b.owned_morty_id : "";
+  const wanted = typeof b.requested_morty_id === "string" ? b.requested_morty_id : "";
+  const variant = Number(b.request_variant) || 0;
+  const free = b.is_free_trade !== false;
+  if (!wanted || !MP_MORTYS[wanted]) return pmError("FAILED");
+  const m = await ctx.env.DB.prepare("SELECT id, locked, mp_locked FROM owned_mortys WHERE id = ? AND user_id = ?").bind(ownedId, user.id).first<{ id: string; locked: number; mp_locked: number }>();
+  if (!m) return pmError("TRADE_REQUEST_MORTY_DOES_NOT_BELONG_TO_PLAYER");
+  if (m.locked || m.mp_locked || await inAnyDeck(ctx.env, user.id, ownedId)) return pmError("TRADE_MORTY_LOCKED");
+  const cd = await tradeCooldown(ctx.env, user.id);
+  if (free) {
+    if (cd.trades >= TRADE_MAX_FREE) return pmError("FAILED");
+  } else {
+    const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?").bind(TRADE_PREMIUM_COST, user.id, TRADE_PREMIUM_COST).run();
+    if (!paid.meta.changes) return pmError("FAILED");
+  }
+  const id = "trade-" + randomId(12);
+  const lock = await ctx.env.DB.prepare("UPDATE owned_mortys SET locked = 1 WHERE id = ? AND user_id = ? AND locked = 0").bind(ownedId, user.id).run();
+  if (!lock.meta.changes) {
+    if (!free) await ctx.env.DB.prepare("UPDATE users SET coupons = coupons + ? WHERE id = ?").bind(TRADE_PREMIUM_COST, user.id).run();
+    return pmError("TRADE_MORTY_LOCKED");
+  }
+  const stmts = [ctx.env.DB.prepare("INSERT INTO pm_trades (id, user_id, owned_morty_id, request_morty_id, request_variant, is_free_trade, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, user.id, ownedId, wanted, variant, free ? 1 : 0, now())];
+  if (free) stmts.push(ctx.env.DB.prepare(`INSERT INTO pm_trade_cooldowns (user_id, trades, window_start) VALUES (?, 1, ?)
+    ON CONFLICT (user_id) DO UPDATE SET trades = ?, window_start = ?`).bind(user.id, cd.windowStart, cd.trades + 1, cd.windowStart));
+  await ctx.env.DB.batch(stmts);
+  for (const f of await friendIds(ctx.env, user.id)) await queueEvent(ctx.env, f, "trade_request_submit", { trade_id: id, player_id: user.id });
+  const after = await tradeCooldown(ctx.env, user.id);
+  const coupons = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
+  return json({
+    trade: tradeDict({ id, user_id: user.id, owned_morty_id: ownedId, request_morty_id: wanted, request_variant: variant, is_free_trade: free ? 1 : 0 }),
+    cooldown: { trades: after.trades, expiry: after.expiry },
+    coupons: coupons?.coupons ?? 0,
+  });
+}
+
+// POST /pm/trading/offer-morty {session_id, player_id, offered_morty_id, trade_request_id} ->
+// TradeOfferCreateResponse {offer}. A friend's trade only; the Morty must be the species and variant asked for.
+export async function tradingOfferMorty(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const tradeId = typeof b.trade_request_id === "string" ? b.trade_request_id : "";
+  const ownedId = typeof b.offered_morty_id === "string" ? b.offered_morty_id : "";
+  const t = await ctx.env.DB.prepare("SELECT id, user_id, owned_morty_id, request_morty_id, request_variant, is_free_trade FROM pm_trades WHERE id = ?").bind(tradeId).first<TradeRow>();
+  if (!t || t.user_id === user.id || !(await friendIds(ctx.env, user.id)).includes(t.user_id)) return pmError("TRADE_NO_TRADE_EXISTS");
+  const m = await ctx.env.DB.prepare("SELECT id, user_id, morty_id, data, locked, mp_locked FROM owned_mortys WHERE id = ?").bind(ownedId).first<{ id: string; user_id: string; morty_id: string; data: string; locked: number; mp_locked: number }>();
+  if (!m) return pmError("TRADE_NO_SUCH_MORTY");
+  if (m.user_id !== user.id) return pmError("TRADE_OFFER_MORTY_DOES_NOT_BELONG_TO_OFFERING_PLAYER");
+  if (m.morty_id !== t.request_morty_id || (Number(safeJson(m.data).variant) || 0) !== t.request_variant) return pmError("TRADE_MORTY_NOT_MATCH_CRITERIA");
+  if (m.locked || m.mp_locked || await inAnyDeck(ctx.env, user.id, ownedId)) return pmError("FAILED");
+  const lock = await ctx.env.DB.prepare("UPDATE owned_mortys SET locked = 1 WHERE id = ? AND user_id = ? AND locked = 0").bind(ownedId, user.id).run();
+  if (!lock.meta.changes) return pmError("FAILED");
+  const id = "offer-" + randomId(12);
+  await ctx.env.DB.prepare("INSERT INTO pm_trade_offers (id, trade_id, user_id, owned_morty_id, created_at) VALUES (?, ?, ?, ?, ?)").bind(id, tradeId, user.id, ownedId, now()).run();
+  await queueEvent(ctx.env, t.user_id, "trade_offer_submit", { trade_id: tradeId, trade_offer_id: id, player_id: user.id });
+  return json({ offer: { trade_offer_id: id, player_id: user.id, morty_offer_id: ownedId, trade_id: tradeId, request_user_name: user.username, offering_morty_id: m.morty_id, request_morty_id: t.request_morty_id } });
+}
+
+// POST /pm/trading/get-trades {session_id, player_id} -> TradeDataResponse: the trade requests of the player and
+// their friends, the player's own offers and the offers on the player's requests, the Mortys in all of them (with
+// their attacks), the player's last 20 completed trades and their free-trade cooldown.
+export async function tradingGetTrades(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const ids = [user.id, ...(await friendIds(ctx.env, user.id))];
+  const ph = ids.map(() => "?").join(",");
+  const trades = (await ctx.env.DB.prepare(`SELECT id, user_id, owned_morty_id, request_morty_id, request_variant, is_free_trade FROM pm_trades WHERE user_id IN (${ph}) ORDER BY created_at`)
+    .bind(...ids).all<TradeRow>()).results ?? [];
+  const offers = (await ctx.env.DB.prepare(`SELECT o.id, o.trade_id, o.user_id, o.owned_morty_id, u.username, m.morty_id AS offering_morty_id, t.request_morty_id, t.user_id AS trade_user
+      FROM pm_trade_offers o JOIN pm_trades t ON t.id = o.trade_id JOIN users u ON u.id = o.user_id LEFT JOIN owned_mortys m ON m.id = o.owned_morty_id
+      WHERE o.user_id = ? OR t.user_id = ? ORDER BY o.created_at`).bind(user.id, user.id)
+    .all<OfferRow & { username: string; offering_morty_id: string; request_morty_id: string; trade_user: string }>()).results ?? [];
+  const mortyIds = [...new Set([...trades.map((t) => t.owned_morty_id), ...offers.map((o) => o.owned_morty_id)])];
+  const mortys: Record<string, unknown>[] = [];
+  const attacks: Record<string, unknown>[] = [];
+  if (mortyIds.length) {
+    const rows = (await ctx.env.DB.prepare(`SELECT id, morty_id, level, xp, data, locked, mp_locked FROM owned_mortys WHERE id IN (${mortyIds.map(() => "?").join(",")})`)
+      .bind(...mortyIds).all<OwnedMortyRow>()).results ?? [];
+    for (const r of rows) { const d = tradeMortyDict(r); mortys.push(d.morty); attacks.push(...d.attacks); }
+  }
+  const done = (await ctx.env.DB.prepare(`SELECT * FROM pm_trades_done WHERE request_user_id = ? OR offer_user_id = ? ORDER BY created_at DESC LIMIT 20`)
+    .bind(user.id, user.id).all<Record<string, unknown>>()).results ?? [];
+  const cd = await tradeCooldown(ctx.env, user.id);
+  return json({
+    trade_requests: trades.map(tradeDict),
+    trade_offers: offers.map((o) => ({ trade_offer_id: o.id, player_id: o.user_id, morty_offer_id: o.owned_morty_id, trade_id: o.trade_id, request_user_name: o.username, offering_morty_id: o.offering_morty_id, request_morty_id: o.request_morty_id })),
+    trade_mortys: mortys,
+    trade_attacks: attacks,
+    competed_trades: done.map((d) => ({ completed_trade_id: d.id, request_player_id: d.request_user_id, offer_player_id: d.offer_user_id, morty_request_id: d.morty_request_id, morty_offer_id: d.morty_offer_id, trade_offer_id: d.trade_offer_id, trade_request_id: d.trade_request_id, is_free_trade: !!d.is_free_trade })),
+    player_cooldown_data: { trades: cd.trades, expiry: cd.expiry },
+  });
+}
+
+// Ends a trade request: its offers' Mortys and its own are unlocked, the rows go.
+async function closeTrade(env: Env, t: TradeRow, keepOfferId: string | null): Promise<void> {
+  const offers = (await env.DB.prepare("SELECT id, user_id, owned_morty_id FROM pm_trade_offers WHERE trade_id = ?").bind(t.id).all<OfferRow>()).results ?? [];
+  const stmts = [];
+  for (const o of offers) {
+    if (o.id === keepOfferId) continue;
+    stmts.push(env.DB.prepare("UPDATE owned_mortys SET locked = 0 WHERE id = ? AND user_id = ?").bind(o.owned_morty_id, o.user_id));
+  }
+  stmts.push(env.DB.prepare("UPDATE owned_mortys SET locked = 0 WHERE id = ? AND user_id = ?").bind(t.owned_morty_id, t.user_id));
+  stmts.push(env.DB.prepare("DELETE FROM pm_trades WHERE id = ?").bind(t.id));
+  stmts.push(env.DB.prepare("DELETE FROM pm_trade_offers WHERE trade_id = ?").bind(t.id));
+  await env.DB.batch(stmts);
+  for (const o of offers) if (o.id !== keepOfferId) await queueEvent(env, o.user_id, "trade_offer_rejected", { trade_id: t.id, trade_offer_id: o.id });
+}
+
+// POST /pm/trading/offer-response {session_id, trade_request_id, trade_offer_id, request_accepted}: the requester
+// accepts (the two Mortys swap owners, leave both players' decks, the trade is recorded and its other offers are
+// turned down) or declines one offer. eTradeOfferResponseError TRADE_NO_TRADE_EXISTS, TRADE_NO_OFFER_EXISTS.
+export async function tradingOfferResponse(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const t = await ctx.env.DB.prepare("SELECT id, user_id, owned_morty_id, request_morty_id, request_variant, is_free_trade FROM pm_trades WHERE id = ? AND user_id = ?")
+    .bind(String(b.trade_request_id ?? ""), user.id).first<TradeRow>();
+  if (!t) return pmError("TRADE_NO_TRADE_EXISTS");
+  const o = await ctx.env.DB.prepare("SELECT id, trade_id, user_id, owned_morty_id FROM pm_trade_offers WHERE id = ? AND trade_id = ?").bind(String(b.trade_offer_id ?? ""), t.id).first<OfferRow>();
+  if (!o) return pmError("TRADE_NO_OFFER_EXISTS");
+  if (!b.request_accepted) {
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare("UPDATE owned_mortys SET locked = 0 WHERE id = ? AND user_id = ?").bind(o.owned_morty_id, o.user_id),
+      ctx.env.DB.prepare("DELETE FROM pm_trade_offers WHERE id = ?").bind(o.id),
+    ]);
+    await queueEvent(ctx.env, o.user_id, "trade_offer_rejected", { trade_id: t.id, trade_offer_id: o.id });
+    return json({});
+  }
+  // The swap: each Morty changes owner (unlocked, out of every deck of its old owner).
+  const dropFromDecks = async (userId: string, ownedId: string) => {
+    const decks = (await ctx.env.DB.prepare("SELECT slot, morty_ids FROM decks WHERE user_id = ?").bind(userId).all<{ slot: number; morty_ids: string }>()).results ?? [];
+    return decks.filter((d) => (safeJson(d.morty_ids, []) as string[]).includes(ownedId))
+      .map((d) => ctx.env.DB.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND slot = ?")
+        .bind(JSON.stringify((safeJson(d.morty_ids, []) as string[]).filter((x) => x !== ownedId)), userId, d.slot));
+  };
+  await closeTrade(ctx.env, t, o.id);
+  await ctx.env.DB.batch([
+    ...(await dropFromDecks(t.user_id, t.owned_morty_id)),
+    ...(await dropFromDecks(o.user_id, o.owned_morty_id)),
+    ctx.env.DB.prepare("UPDATE owned_mortys SET user_id = ?, locked = 0 WHERE id = ? AND user_id = ?").bind(o.user_id, t.owned_morty_id, t.user_id),
+    ctx.env.DB.prepare("UPDATE owned_mortys SET user_id = ?, locked = 0 WHERE id = ? AND user_id = ?").bind(t.user_id, o.owned_morty_id, o.user_id),
+    ctx.env.DB.prepare(`INSERT INTO pm_trades_done (id, request_user_id, offer_user_id, morty_request_id, morty_offer_id, trade_offer_id, trade_request_id, is_free_trade, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind("done-" + randomId(12), t.user_id, o.user_id, t.owned_morty_id, o.owned_morty_id, o.id, t.id, t.is_free_trade, now()),
+  ]);
+  await queueEvent(ctx.env, o.user_id, "trade_offer_accepted", { trade_id: t.id, trade_offer_id: o.id });
+  return json({});
+}
+
+// POST /pm/trading/cancel-trade {session_id, trade_id}: withdraws the player's trade request (offers turned down).
+export async function tradingCancelTrade(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const t = await ctx.env.DB.prepare("SELECT id, user_id, owned_morty_id, request_morty_id, request_variant, is_free_trade FROM pm_trades WHERE id = ? AND user_id = ?")
+    .bind(String(b.trade_id ?? ""), user.id).first<TradeRow>();
+  if (!t) return pmError("FAILED");
+  await closeTrade(ctx.env, t, null);
+  return json({});
+}
+
+// POST /pm/trading/cancel-trade-offer {session_id, trade_offer_id}: withdraws the player's offer.
+// eTradeOfferCancelError TRADE_NO_SUCH_OFFER.
+export async function tradingCancelTradeOffer(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const o = await ctx.env.DB.prepare("SELECT id, trade_id, user_id, owned_morty_id FROM pm_trade_offers WHERE id = ? AND user_id = ?").bind(String(b.trade_offer_id ?? ""), user.id).first<OfferRow>();
+  if (!o) return pmError("TRADE_NO_SUCH_OFFER");
+  await ctx.env.DB.batch([
+    ctx.env.DB.prepare("UPDATE owned_mortys SET locked = 0 WHERE id = ? AND user_id = ?").bind(o.owned_morty_id, user.id),
+    ctx.env.DB.prepare("DELETE FROM pm_trade_offers WHERE id = ?").bind(o.id),
+  ]);
+  return json({});
+}
