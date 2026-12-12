@@ -573,3 +573,29 @@ export async function setActiveDeck(ctx: Ctx): Promise<Response> {
   ]);
   return json(await deckState(ctx.env, user.id));
 }
+
+// POST /pm/session/deck/edit {session_id, deck_id, owned_morty_ids} -> PlayerEditDeckResponse {active_deck_id, decks}:
+// saves a deck from the daycare's deck editor. eEditDeckError DECK_ID_INVALID for a deck the player doesn't own,
+// OWNED_MORTY_IDS_LENGTH for 0 or more than 5 Mortys, OWNED_MORTY_IDS_INVALID for duplicates or Mortys the player
+// doesn't own, FAILED for a Morty listed in a trade offer or an active deck with no living Morty.
+export async function editDeck(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const slot = Number(b.deck_id);
+  if (!Number.isInteger(slot) || slot < 0) return pmError("DECK_ID_INVALID");
+  const deck = await ctx.env.DB.prepare("SELECT is_active FROM decks WHERE user_id = ? AND slot = ?").bind(user.id, slot).first<{ is_active: number }>();
+  if (!deck) return pmError("DECK_ID_INVALID");
+  const ids = b.owned_morty_ids;
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 5) return pmError("OWNED_MORTY_IDS_LENGTH");
+  if (!ids.every((x) => typeof x === "string") || new Set(ids).size !== ids.length) return pmError("OWNED_MORTY_IDS_INVALID");
+  const rows = await ctx.env.DB.prepare(`SELECT id, locked, data FROM owned_mortys WHERE user_id = ? AND id IN (${ids.map(() => "?").join(",")})`)
+    .bind(user.id, ...ids).all<{ id: string; locked: number; data: string }>();
+  const found = rows.results ?? [];
+  if (found.length !== ids.length) return pmError("OWNED_MORTY_IDS_INVALID");
+  if (found.some((m) => m.locked)) return pmError("FAILED");
+  if (deck.is_active && !found.some((r) => {
+    const d = safeJson(r.data, {}) as { hp?: unknown };
+    return typeof d.hp !== "number" || d.hp > 0;
+  })) return pmError("FAILED");
+  await ctx.env.DB.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND slot = ?").bind(JSON.stringify(ids), user.id, slot).run();
+  return json(await deckState(ctx.env, user.id));
+}

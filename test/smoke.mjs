@@ -233,6 +233,13 @@ assert.equal(sa.active_deck_id, 0);
 assert.ok(Array.isArray(sa.decks));
 assert.equal((await post("/pm/session/deck/set-active", { session_id: sid, deck_id: 7 })).error.code, "DECK_ID_INVALID");
 assert.equal((await post("/pm/session/deck/set-active", { session_id: sid, deck_id: "x" })).error.code, "DECK_ID_INVALID");
+// daycare deck editor: save deck 0 with hu; bad sizes / ids / decks are refused
+const ed = await post("/pm/session/deck/edit", { session_id: sid, deck_id: 0, owned_morty_ids: [hu.ids[0]] });
+assert.deepEqual(ed.decks.find((d) => d.deck_id === 0).owned_morty_ids, [hu.ids[0]]);
+assert.equal((await post("/pm/session/deck/edit", { session_id: sid, deck_id: 0, owned_morty_ids: [] })).error.code, "OWNED_MORTY_IDS_LENGTH");
+assert.equal((await post("/pm/session/deck/edit", { session_id: sid, deck_id: 0, owned_morty_ids: [hu.ids[0], hu.ids[0]] })).error.code, "OWNED_MORTY_IDS_INVALID");
+assert.equal((await post("/pm/session/deck/edit", { session_id: sid, deck_id: 0, owned_morty_ids: ["nope"] })).error.code, "OWNED_MORTY_IDS_INVALID");
+assert.equal((await post("/pm/session/deck/edit", { session_id: sid, deck_id: 9, owned_morty_ids: [hu.ids[0]] })).error.code, "DECK_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item, use-item, shiny potion");
 
