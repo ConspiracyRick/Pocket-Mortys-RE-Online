@@ -42,7 +42,7 @@ The RE Online Worker serves this protocol under `/pm`. Status: **done** = implem
 | NetworkPlayerAPI | GetOwnedDimensions | `/session/dimensions/query` | session_id | |
 | NetworkPlayerAPI | UseItemOnAccount | `/session/use-shiny-potion` | session_id | |
 | NetworkPlayerAPI | UseShinyPotion | `/session/use-shiny-potion` | session_id | |
-| NetworkPlayerAPI | HealActiveMortyDeck | `/session/heal` | session_id | |
+| NetworkPlayerAPI | HealActiveMortyDeck | `/session/heal` | session_id | done |
 | NetworkPlayerAPI | UseItem | `/session/use-item` | session_id, owned_morty_id, item_id | |
 | NetworkPlayerAPI | UseGeneralItem | `/session/use-general-item` | session_id, item_id | |
 | NetworkPlayerAPI | BuyItem | `/session/buy-item` | session_id, item_id | |

@@ -6,7 +6,7 @@
 //   POST /user/login    {secret, consent_identifier}   -> {session_url}
 //   GET  <session_url>  (server-sent events)           -> event "session_start": {session_id, ping_url,
 //                                                          ping_interval, keep_alive, worlds}
-//   every other call: POST JSON with session_id in the body.
+//   every other call: POST JSON with session_id in the body (e.g. /session/heal heals the active deck).
 // Errors are {"error": {"code": "<ENUM_NAME>"}} with the code taken from the calling API's error enum.
 import { ApiError, Ctx, Env, User, body, createSession, hashPassword, json, now, randomId, setting, sha256 } from "../lib.js";
 
@@ -172,7 +172,7 @@ export async function playerDetails(ctx: Ctx): Promise<Response> {
   const xp = extra?.mp_xp ?? 0;
   const lv = levelForXp(xp);
   const mortys = await ctx.env.DB.prepare("SELECT id, morty_id, level, xp, data, locked FROM owned_mortys WHERE user_id = ?")
-    .bind(user.id).all<{ id: string; morty_id: string; level: number; xp: number; data: string; locked: number }>();
+    .bind(user.id).all<OwnedMortyRow>();
   const decks = await ctx.env.DB.prepare("SELECT slot, morty_ids, is_active FROM decks WHERE user_id = ? ORDER BY slot")
     .bind(user.id).all<{ slot: number; morty_ids: string; is_active: number }>();
   const deckRows = decks.results ?? [];
@@ -196,10 +196,58 @@ export async function playerDetails(ctx: Ctx): Promise<Response> {
     morty_slots: 750,
     owned_avatars: [{ player_avatar_id: user.avatar_id }],
     tags: [],
-    morties: (mortys.results ?? []).map((m) => ({
-      owned_morty_id: m.id, morty_id: m.morty_id, level: m.level, xp: m.xp, is_locked: !!m.locked, ...safeJson(m.data),
-    })),
+    // MPOpponentData.SetFromDict reads "owned_morties"; "morties" is kept for older clients.
+    owned_morties: (mortys.results ?? []).map(ownedMortyDict),
+    morties: (mortys.results ?? []).map(ownedMortyDict),
   });
+}
+
+type OwnedMortyRow = { id: string; morty_id: string; level: number; xp: number; data: string; locked: number };
+
+// One owned Morty in the original MPOpponentMortyData.SetFromDict shape (the data blob holds hp, stats, attacks...).
+function ownedMortyDict(m: OwnedMortyRow): Record<string, unknown> {
+  return { owned_morty_id: m.id, morty_id: m.morty_id, level: m.level, xp: m.xp, is_locked: !!m.locked, ...safeJson(m.data) };
+}
+
+// The original's HealActiveMortyDeck result: every Morty in the active deck back to full HP (hp_stat), ailments
+// cleared and attack PP refilled. The server only knows a Morty's max HP when its data carries hp_stat; without
+// it "hp" is dropped so the client falls back to its own full value.
+function healedData(dataJson: string): string {
+  const d = safeJson(dataJson);
+  if (typeof d.hp_stat === "number") d.hp = d.hp_stat; else delete d.hp;
+  d.is_poisoned = false;
+  d.is_paralysed = false;
+  if (Array.isArray(d.owned_attacks)) {
+    for (const a of d.owned_attacks) if (a && typeof a === "object" && typeof a.pp_stat === "number") a.pp = a.pp_stat;
+  }
+  return JSON.stringify(d);
+}
+
+// POST /pm/session/heal {session_id} -> PlayerHealActiveMortyDeckResponse {streak, owned_morties}. Heals the active
+// deck and, as in the original, resets the win streak (the client stores it as its XP multiplier). Error codes come
+// from eHealActiveMortyDeckError (UNKOWN, FAILED).
+export async function heal(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const deck = await ctx.env.DB.prepare("SELECT morty_ids FROM decks WHERE user_id = ? AND is_active = 1 ORDER BY slot LIMIT 1")
+    .bind(user.id).first<{ morty_ids: string }>();
+  if (!deck) return pmError("FAILED");
+  const ids = (safeJson(deck.morty_ids, []) as unknown[]).filter((x): x is string => typeof x === "string").slice(0, 5);
+  const healed: OwnedMortyRow[] = [];
+  if (ids.length) {
+    const rows = await ctx.env.DB.prepare(
+      `SELECT id, morty_id, level, xp, data, locked FROM owned_mortys WHERE user_id = ? AND id IN (${ids.map(() => "?").join(",")})`
+    ).bind(user.id, ...ids).all<OwnedMortyRow>();
+    const stmts = [];
+    for (const m of rows.results ?? []) {
+      m.data = healedData(m.data);
+      healed.push(m);
+      // Mortys locked in a trade offer stay as listed.
+      if (!m.locked) stmts.push(ctx.env.DB.prepare("UPDATE owned_mortys SET data = ? WHERE id = ? AND user_id = ? AND locked = 0").bind(m.data, m.id, user.id));
+    }
+    if (stmts.length) await ctx.env.DB.batch(stmts);
+  }
+  await ctx.env.DB.prepare("UPDATE users SET mp_streak = 0 WHERE id = ?").bind(user.id).run();
+  return json({ streak: 0, owned_morties: healed.map(ownedMortyDict) });
 }
 
 function safeJson(s: string, fallback: unknown = {}): any {

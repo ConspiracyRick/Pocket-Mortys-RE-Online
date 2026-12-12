@@ -193,7 +193,14 @@ assert.equal((await post("/pm/session/room-users", { session_id: sid })).users.l
 const tk = await post("/pm/session/token", { session_id: sid }); assert.ok(tk.ok && tk.token);
 assert.ok((await post("/session/deck/edit", { slot: 0, mortyIds: [], active: true }, tk.token)).ok); // the token works on the main API
 assert.equal((await post("/pm/arena/unknown", {})).error.code, "NOT_IMPLEMENTED");
-step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link");
+const hu = await post("/session/owned_morties/upload", { mortys: [{ mortyId: "MortyDefault", level: 5, data: { hp: 3, hp_stat: 40, is_poisoned: true, owned_attacks: [{ attack_id: "AttackPunch", pp: 0, pp_stat: 10 }] } }] }, tk.token);
+assert.ok((await post("/session/deck/edit", { slot: 0, mortyIds: [hu.ids[0]], active: true }, tk.token)).ok);
+const hl = await post("/pm/session/heal", { session_id: sid });
+assert.equal(hl.streak, 0); assert.equal(hl.owned_morties.length, 1);
+assert.deepEqual([hl.owned_morties[0].owned_morty_id, hl.owned_morties[0].hp, hl.owned_morties[0].is_poisoned, hl.owned_morties[0].owned_attacks[0].pp], [hu.ids[0], 40, false, 10]);
+const pd2 = await post("/pm/session/player-details", { session_id: sid });
+assert.equal(pd2.owned_morties[0].hp, 40); assert.equal(pd2.streak, 0);
+step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal");
 
 assert.equal((await get("/nope")).status, 404);
 assert.equal((await get("/user/login")).status, 405); step("404 / 405");
