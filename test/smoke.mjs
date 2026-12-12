@@ -216,6 +216,18 @@ assert.equal((await post("/pm/session/use-item", { session_id: sid, owned_morty_
 const hu2 = await post("/session/owned_morties/upload", { mortys: [{ mortyId: "MortyDefault", level: 5, data: { hp: 5, hp_stat: 40 } }] }, tk.token);
 const ui = await post("/pm/session/use-item", { session_id: sid, owned_morty_id: hu2.ids[0], item_id: "ItemSerum" });
 assert.deepEqual([ui.is_success, ui.owned_morties[0].hp, ui.owned_items[0].quantity], [true, 25, 1]);
+// lock + release (hu2 is outside the active deck, which holds hu)
+const lk1 = await post("/pm/session/owned_morties/lock", { session_id: sid, owned_morty_id: hu2.ids[0], is_locked: true });
+assert.equal(lk1.active_deck_id, 0); assert.deepEqual(lk1.decks[0].owned_morty_ids, [hu.ids[0]]);
+assert.equal((await post("/pm/session/owned_morties/release-multiple", { session_id: sid, owned_morty_ids: [hu2.ids[0]] })).error.code, "FAILED"); // locked
+assert.equal((await post("/pm/session/owned_morties/lock", { session_id: sid, owned_morty_id: "nope", is_locked: true })).error.code, "OWNED_MORTY_ID_INVALID");
+assert.equal((await post("/pm/session/owned_morties/release-multiple", { session_id: sid, owned_morty_ids: [hu.ids[0]] })).error.code, "FAILED"); // last in the active deck
+const pdl = await post("/pm/session/player-details", { session_id: sid });
+assert.equal(pdl.owned_morties.find((m) => m.owned_morty_id === hu2.ids[0]).is_locked, true);
+await post("/pm/session/owned_morties/lock", { session_id: sid, owned_morty_id: hu2.ids[0], is_locked: false });
+assert.ok((await post("/pm/session/owned_morties/attempt-release-multiple", { session_id: sid, owned_morty_ids: [hu2.ids[0]] })).decks);
+assert.ok((await post("/pm/session/owned_morties/release-multiple", { session_id: sid, owned_morty_ids: [hu2.ids[0]] })).decks);
+assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item, use-item, shiny potion");
 
 assert.equal((await get("/nope")).status, 404);

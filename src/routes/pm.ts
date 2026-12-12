@@ -172,7 +172,7 @@ export async function playerDetails(ctx: Ctx): Promise<Response> {
   const shinyUntil = extra?.mp_shiny_until ?? 0;
   const xp = extra?.mp_xp ?? 0;
   const lv = levelForXp(xp);
-  const mortys = await ctx.env.DB.prepare("SELECT id, morty_id, level, xp, data, locked FROM owned_mortys WHERE user_id = ?")
+  const mortys = await ctx.env.DB.prepare("SELECT id, morty_id, level, xp, data, locked, mp_locked FROM owned_mortys WHERE user_id = ?")
     .bind(user.id).all<OwnedMortyRow>();
   const decks = await ctx.env.DB.prepare("SELECT slot, morty_ids, is_active FROM decks WHERE user_id = ? ORDER BY slot")
     .bind(user.id).all<{ slot: number; morty_ids: string; is_active: number }>();
@@ -206,11 +206,12 @@ export async function playerDetails(ctx: Ctx): Promise<Response> {
   });
 }
 
-type OwnedMortyRow = { id: string; morty_id: string; level: number; xp: number; data: string; locked: number };
+type OwnedMortyRow = { id: string; morty_id: string; level: number; xp: number; data: string; locked: number; mp_locked?: number };
 
 // One owned Morty in the original MPOpponentMortyData.SetFromDict shape (the data blob holds hp, stats, attacks...).
 function ownedMortyDict(m: OwnedMortyRow): Record<string, unknown> {
-  return { owned_morty_id: m.id, morty_id: m.morty_id, level: m.level, xp: m.xp, is_locked: !!m.locked, ...safeJson(m.data) };
+  // is_locked is the player's own lock (Lock on the stats screen), is_trading_locked a Morty listed in a trade offer.
+  return { owned_morty_id: m.id, morty_id: m.morty_id, level: m.level, xp: m.xp, ...safeJson(m.data), is_locked: !!m.mp_locked, is_trading_locked: !!m.locked };
 }
 
 // The original's HealActiveMortyDeck result: every Morty in the active deck back to full HP (hp_stat), ailments
@@ -239,7 +240,7 @@ export async function heal(ctx: Ctx): Promise<Response> {
   const healed: OwnedMortyRow[] = [];
   if (ids.length) {
     const rows = await ctx.env.DB.prepare(
-      `SELECT id, morty_id, level, xp, data, locked FROM owned_mortys WHERE user_id = ? AND id IN (${ids.map(() => "?").join(",")})`
+      `SELECT id, morty_id, level, xp, data, locked, mp_locked FROM owned_mortys WHERE user_id = ? AND id IN (${ids.map(() => "?").join(",")})`
     ).bind(user.id, ...ids).all<OwnedMortyRow>();
     const stmts = [];
     for (const m of rows.results ?? []) {
@@ -434,7 +435,7 @@ export async function useItem(ctx: Ctx): Promise<Response> {
   const have = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?")
     .bind(user.id, itemId).first<{ quantity: number }>();
   if (!have || have.quantity < 1) return pmError("FAILED");
-  const m = await ctx.env.DB.prepare("SELECT id, morty_id, level, xp, data, locked FROM owned_mortys WHERE id = ? AND user_id = ?")
+  const m = await ctx.env.DB.prepare("SELECT id, morty_id, level, xp, data, locked, mp_locked FROM owned_mortys WHERE id = ? AND user_id = ?")
     .bind(mortyId, user.id).first<OwnedMortyRow>();
   if (!m || m.locked) return pmError("FAILED");
   const d = safeJson(m.data);
@@ -480,4 +481,70 @@ export async function useShinyPotion(ctx: Ctx): Promise<Response> {
   }
   const left = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = 'ItemShinyPotion'").bind(user.id).first<{ quantity: number }>();
   return json({ quantity: left?.quantity ?? 0, shiny_potion_active: true, end_usage_time: new Date(until * 1000).toISOString(), shiny_potion_item_id: "ItemShinyPotion" });
+}
+
+// Decks in the PlayerReleaseMortyResponse / player-details shape.
+async function deckState(env: Env, userId: string): Promise<{ active_deck_id: number; decks: { deck_id: number; owned_morty_ids: string[] }[] }> {
+  const rows = await env.DB.prepare("SELECT slot, morty_ids, is_active FROM decks WHERE user_id = ? ORDER BY slot")
+    .bind(userId).all<{ slot: number; morty_ids: string; is_active: number }>();
+  const list = rows.results ?? [];
+  return {
+    active_deck_id: list.find((d) => d.is_active)?.slot ?? 0,
+    decks: list.map((d) => ({ deck_id: d.slot, owned_morty_ids: safeJson(d.morty_ids, []) })),
+  };
+}
+
+// POST /pm/session/owned_morties/lock {session_id, owned_morty_id, is_locked} -> PlayerReleaseMortyResponse
+// {active_deck_id, decks}. eReleaseMortyError OWNED_MORTY_ID_INVALID for a Morty the player doesn't own.
+export async function lockMorty(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const id = typeof b.owned_morty_id === "string" ? b.owned_morty_id : "";
+  const r = await ctx.env.DB.prepare("UPDATE owned_mortys SET mp_locked = ? WHERE id = ? AND user_id = ?")
+    .bind(b.is_locked ? 1 : 0, id, user.id).run();
+  if (!r.meta.changes) return pmError("OWNED_MORTY_ID_INVALID");
+  return json(await deckState(ctx.env, user.id));
+}
+
+// Checks a release of owned_morty_ids: all owned, none locked (by the player or in a trade offer), and the active
+// deck keeps at least one Morty.
+async function checkRelease(env: Env, userId: string, ids: unknown): Promise<{ ids: string[] } | { error: string }> {
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 50 || !ids.every((x) => typeof x === "string")) return { error: "OWNED_MORTY_ID_INVALID" };
+  const list = [...new Set(ids as string[])];
+  const rows = await env.DB.prepare(`SELECT id, locked, mp_locked FROM owned_mortys WHERE user_id = ? AND id IN (${list.map(() => "?").join(",")})`)
+    .bind(userId, ...list).all<{ id: string; locked: number; mp_locked: number }>();
+  const found = rows.results ?? [];
+  if (found.length !== list.length) return { error: "OWNED_MORTY_ID_INVALID" };
+  if (found.some((m) => m.locked || m.mp_locked)) return { error: "FAILED" };
+  const active = await env.DB.prepare("SELECT morty_ids FROM decks WHERE user_id = ? AND is_active = 1").bind(userId).first<{ morty_ids: string }>();
+  const left = (safeJson(active?.morty_ids ?? "[]", []) as string[]).filter((x) => !list.includes(x));
+  if (active && left.length === 0) return { error: "FAILED" };
+  return { ids: list };
+}
+
+// POST /pm/session/owned_morties/attempt-release-multiple {session_id, owned_morty_ids}: the checks only.
+export async function attemptReleaseMortys(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const c = await checkRelease(ctx.env, user.id, b.owned_morty_ids);
+  if ("error" in c) return pmError(c.error);
+  return json(await deckState(ctx.env, user.id));
+}
+
+// POST /pm/session/owned_morties/release-multiple {session_id, owned_morty_ids} -> PlayerReleaseMortyResponse:
+// the Mortys are deleted for good and taken out of every deck.
+export async function releaseMortys(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const c = await checkRelease(ctx.env, user.id, b.owned_morty_ids);
+  if ("error" in c) return pmError(c.error);
+  const decks = await ctx.env.DB.prepare("SELECT slot, morty_ids FROM decks WHERE user_id = ?").bind(user.id).all<{ slot: number; morty_ids: string }>();
+  const stmts = [];
+  for (const d of decks.results ?? []) {
+    const ids = safeJson(d.morty_ids, []) as string[];
+    const kept = ids.filter((x) => !c.ids.includes(x));
+    if (kept.length !== ids.length)
+      stmts.push(ctx.env.DB.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND slot = ?").bind(JSON.stringify(kept), user.id, d.slot));
+  }
+  for (const id of c.ids)
+    stmts.push(ctx.env.DB.prepare("DELETE FROM owned_mortys WHERE id = ? AND user_id = ? AND locked = 0 AND mp_locked = 0").bind(id, user.id));
+  await ctx.env.DB.batch(stmts);
+  return json(await deckState(ctx.env, user.id));
 }

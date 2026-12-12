@@ -34,9 +34,9 @@ The RE Online Worker serves this protocol under `/pm`. Status: **done** = implem
 | NetworkPlayerAPI | PurchaseDeckSlot | `/session/decks/slots/buy` | session_id | |
 | NetworkPlayerAPI | EditDeck | `/session/deck/edit` | session_id, deck_id, owned_morty_ids | |
 | NetworkPlayerAPI | EditMortyAttacks | `/session/owned_morties/learn-attacks` | session_id, owned_morties, morty_labs | |
-| NetworkPlayerAPI | LockMorty | `/session/owned_morties/lock` | session_id, owned_morty_id, is_locked | |
-| NetworkPlayerAPI | AttemptReleaseMortys | `/session/owned_morties/attempt-release-multiple` | session_id, owned_morty_ids | |
-| NetworkPlayerAPI | ReleaseMortys | `/session/owned_morties/release-multiple` | session_id, owned_morty_ids | |
+| NetworkPlayerAPI | LockMorty | `/session/owned_morties/lock` | session_id, owned_morty_id, is_locked | done |
+| NetworkPlayerAPI | AttemptReleaseMortys | `/session/owned_morties/attempt-release-multiple` | session_id, owned_morty_ids | done |
+| NetworkPlayerAPI | ReleaseMortys | `/session/owned_morties/release-multiple` | session_id, owned_morty_ids | done |
 | NetworkPlayerAPI | SetActiveDeck | `/session/deck/set-active` | session_id, deck_id | |
 | NetworkPlayerAPI | PurchaseDimension | `/session/dimensions/buy` | session_id, dimension_to_buy_id | |
 | NetworkPlayerAPI | GetOwnedDimensions | `/session/dimensions/query` | session_id | |

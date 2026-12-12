@@ -18,9 +18,9 @@ export async function createOffer(ctx: Ctx): Promise<Response> {
   const open = await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM trade_offers WHERE user_id = ? AND status = 'open'")
     .bind(u.id).first<{ n: number }>();
   if ((open?.n ?? 0) >= MAX_OPEN_OFFERS) throw new ApiError(409, "too_many_offers", `At most ${MAX_OPEN_OFFERS} open offers.`);
-  const m = await ctx.env.DB.prepare("SELECT locked FROM owned_mortys WHERE id = ? AND user_id = ?").bind(ownedId, u.id).first<{ locked: number }>();
+  const m = await ctx.env.DB.prepare("SELECT locked, mp_locked FROM owned_mortys WHERE id = ? AND user_id = ?").bind(ownedId, u.id).first<{ locked: number; mp_locked: number }>();
   if (!m) throw new ApiError(404, "not_found", "No such Morty.");
-  if (m.locked) throw new ApiError(409, "locked", "That Morty is already in an offer or locked.");
+  if (m.locked || m.mp_locked) throw new ApiError(409, "locked", "That Morty is already in an offer or locked.");
   await assertNotInDeck(ctx, u.id, ownedId);
   const id = randomId();
   await ctx.env.DB.batch([
