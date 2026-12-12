@@ -1198,7 +1198,9 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     if (me.hp <= 0) return pmError("OWNED_MORTY_ID_INVALID");
     const moveId = String(b.move_id ?? "");
     const slot = me.attacks.find((a) => a.attack_id === moveId);
-    if (!slot || slot.pp === 0) return pmError("MOVE_ID_ATTACK_INVALID");
+    // Struggle is the move when every attack is out of PP.
+    const struggle = moveId === "AttackStruggle" && me.attacks.every((a) => a.pp === 0);
+    if (!struggle && (!slot || slot.pp === 0)) return pmError("MOVE_ID_ATTACK_INVALID");
     const meFirst = me.spd * stageMul(me.stages.Speed ?? 0) * (me.paralysed ? 0.5 : 1) >= foe.spd * stageMul(foe.stages.Speed ?? 0) * (foe.paralysed ? 0.5 : 1);
     const order: [BMorty, BMorty, string, string, string][] = meFirst
       ? [[me, foe, moveId, user.id, enemyId], [foe, me, pickEnemyAttack(foe, rnd), enemyId, user.id]]
