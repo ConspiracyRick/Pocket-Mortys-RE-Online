@@ -240,6 +240,16 @@ assert.equal((await post("/pm/session/deck/edit", { session_id: sid, deck_id: 0,
 assert.equal((await post("/pm/session/deck/edit", { session_id: sid, deck_id: 0, owned_morty_ids: [hu.ids[0], hu.ids[0]] })).error.code, "OWNED_MORTY_IDS_INVALID");
 assert.equal((await post("/pm/session/deck/edit", { session_id: sid, deck_id: 0, owned_morty_ids: ["nope"] })).error.code, "OWNED_MORTY_IDS_INVALID");
 assert.equal((await post("/pm/session/deck/edit", { session_id: sid, deck_id: 9, owned_morty_ids: [hu.ids[0]] })).error.code, "DECK_ID_INVALID");
+// daycare Combine: MortyScruffy needs 3 points and evolves into MortyUnkempt
+const sc = await post("/session/owned_morties/upload", { mortys: [1, 2, 3, 4].map(() => ({ mortyId: "MortyScruffy", level: 4, data: { hp: 10, hp_stat: 10 } })) }, tk.token);
+const ab1 = await post("/pm/session/owned_morties/absorb", { session_id: sid, owned_morty_id: sc.ids[0], absorb_owned_morty_ids: [sc.ids[1], sc.ids[2]] });
+assert.equal(ab1.modified.evolution_points, 2);
+assert.deepEqual(ab1.removed, [sc.ids[1], sc.ids[2]]);
+assert.equal((await post("/pm/session/owned_morties/absorb", { session_id: sid, owned_morty_id: sc.ids[0], absorb_owned_morty_ids: [hu2.ids[0]] })).error.code, "ABSORB_OWNED_MORTY_IDS_INVALID"); // released earlier
+assert.equal((await post("/pm/session/owned_morties/absorb", { session_id: sid, owned_morty_id: hu.ids[0], absorb_owned_morty_ids: [sc.ids[3]] })).error.code, "ABSORB_NO_EVOLUTION");
+const ab2 = await post("/pm/session/owned_morties/absorb", { session_id: sid, owned_morty_id: sc.ids[0], absorb_owned_morty_ids: [sc.ids[3]] });
+assert.equal(ab2.created.morty_id, "MortyUnkempt");
+assert.ok(ab2.removed.includes(sc.ids[0]));
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item, use-item, shiny potion");
 

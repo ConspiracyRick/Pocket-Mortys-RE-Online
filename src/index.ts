@@ -84,6 +84,7 @@ const routes: [string, string, Handler][] = [
   ["POST", "/pm/session/owned_morties/release-multiple", pm.releaseMortys],
   ["POST", "/pm/session/deck/set-active", pm.setActiveDeck],
   ["POST", "/pm/session/deck/edit", pm.editDeck],
+  ["POST", "/pm/session/owned_morties/absorb", pm.absorbMortys],
 ];
 
 const CORS = {

@@ -9,6 +9,7 @@
 //   every other call: POST JSON with session_id in the body (e.g. /session/heal heals the active deck).
 // Errors are {"error": {"code": "<ENUM_NAME>"}} with the code taken from the calling API's error enum.
 import { ApiError, Ctx, Env, User, body, createSession, hashPassword, json, now, randomId, setting, sha256 } from "../lib.js";
+import { MP_EVOLUTIONS } from "../mpEvolutions.js";
 
 const USERNAME = /^[A-Za-z0-9_\-]{3,20}$/;
 const PING_INTERVAL = 30;   // seconds between client pings
@@ -598,4 +599,80 @@ export async function editDeck(ctx: Ctx): Promise<Response> {
   })) return pmError("FAILED");
   await ctx.env.DB.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND slot = ?").bind(JSON.stringify(ids), user.id, slot).run();
   return json(await deckState(ctx.env, user.id));
+}
+
+// MPMortyDefs.CanBeBlended: Normal takes any variant, Shiny takes Normal/Shiny, Pulsing takes Normal/Pulsing.
+function canBlend(target: number, absorb: number): boolean {
+  if (target === 0) return absorb <= 2;
+  if (target === 1) return absorb <= 1;
+  if (target === 2) return absorb === 0 || absorb === 2;
+  return false;
+}
+
+// POST /pm/session/owned_morties/absorb {session_id, owned_morty_id, absorb_owned_morty_ids} -> AbsorbMortiesResponse
+// {removed, modified | created, decks}: the daycare's Combine. Each absorbed Morty (same kind, blendable variant,
+// not locked or in a trade offer) is one evolution point. Reaching the kind's evolution_req evolves it into the next
+// Morty: a new owned Morty (same level, xp and variant; stats and attacks left for the client) replaces it in every
+// deck. Errors: OWNED_MORTY_ID_INVALID, ABSORB_OWNED_MORTY_IDS_INVALID, ABSORB_NO_EVOLUTION, ABSORB_TOO_MANY,
+// ABSORB_INVALID_MORTY, FAILED (the active deck would have no living Morty left).
+export async function absorbMortys(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const targetId = typeof b.owned_morty_id === "string" ? b.owned_morty_id : "";
+  const target = await ctx.env.DB.prepare("SELECT id, morty_id, level, xp, data, locked, mp_locked FROM owned_mortys WHERE id = ? AND user_id = ?")
+    .bind(targetId, user.id).first<OwnedMortyRow>();
+  if (!target) return pmError("OWNED_MORTY_ID_INVALID");
+  const ids = b.absorb_owned_morty_ids;
+  if (!Array.isArray(ids) || ids.length === 0 || !ids.every((x) => typeof x === "string") || new Set(ids).size !== ids.length || ids.includes(targetId))
+    return pmError("ABSORB_OWNED_MORTY_IDS_INVALID");
+  const evo = MP_EVOLUTIONS[target.morty_id];
+  if (!evo) return pmError("ABSORB_NO_EVOLUTION");
+  const td = safeJson(target.data, {});
+  const points = typeof td.evolution_points === "number" ? td.evolution_points : 0;
+  if (points + ids.length > evo[0]) return pmError("ABSORB_TOO_MANY");
+  const rows = await ctx.env.DB.prepare(`SELECT id, morty_id, data, locked, mp_locked FROM owned_mortys WHERE user_id = ? AND id IN (${ids.map(() => "?").join(",")})`)
+    .bind(user.id, ...ids).all<{ id: string; morty_id: string; data: string; locked: number; mp_locked: number }>();
+  const found = rows.results ?? [];
+  if (found.length !== ids.length) return pmError("ABSORB_OWNED_MORTY_IDS_INVALID");
+  const tv = typeof td.variant === "number" ? td.variant : 0;
+  for (const m of found) {
+    const v = safeJson(m.data, {}).variant;
+    if (m.morty_id !== target.morty_id || m.locked || m.mp_locked || !canBlend(tv, typeof v === "number" ? v : 0)) return pmError("ABSORB_INVALID_MORTY");
+  }
+  // The active deck must keep a living Morty once the absorbed ones are gone.
+  const active = await ctx.env.DB.prepare("SELECT morty_ids FROM decks WHERE user_id = ? AND is_active = 1").bind(user.id).first<{ morty_ids: string }>();
+  const left = (safeJson(active?.morty_ids ?? "[]", []) as string[]).filter((x) => !ids.includes(x));
+  if (active) {
+    if (left.length === 0) return pmError("FAILED");
+    const lr = await ctx.env.DB.prepare(`SELECT data FROM owned_mortys WHERE user_id = ? AND id IN (${left.map(() => "?").join(",")})`).bind(user.id, ...left).all<{ data: string }>();
+    if (!(lr.results ?? []).some((r) => { const h = safeJson(r.data, {}).hp; return typeof h !== "number" || h > 0; })) return pmError("FAILED");
+  }
+  const total = points + ids.length;
+  const stmts = [ctx.env.DB.prepare(`DELETE FROM owned_mortys WHERE user_id = ? AND id IN (${ids.map(() => "?").join(",")})`).bind(user.id, ...ids)];
+  const removed: string[] = [...ids];
+  let replaceWith: string | null = null;
+  let result: OwnedMortyRow;
+  if (total >= evo[0]) {
+    const nd: Record<string, unknown> = { variant: tv, evolution_points: 0 };
+    const newId = crypto.randomUUID();
+    stmts.push(ctx.env.DB.prepare("INSERT INTO owned_mortys (id, user_id, morty_id, level, xp, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .bind(newId, user.id, evo[1], target.level, target.xp, JSON.stringify(nd), now()));
+    stmts.push(ctx.env.DB.prepare("DELETE FROM owned_mortys WHERE user_id = ? AND id = ?").bind(user.id, targetId));
+    removed.push(targetId);
+    replaceWith = newId;
+    result = { id: newId, morty_id: evo[1], level: target.level, xp: target.xp, data: JSON.stringify(nd), locked: 0, mp_locked: 0 };
+  } else {
+    td.evolution_points = total;
+    stmts.push(ctx.env.DB.prepare("UPDATE owned_mortys SET data = ? WHERE id = ? AND user_id = ?").bind(JSON.stringify(td), targetId, user.id));
+    result = { ...target, data: JSON.stringify(td) };
+  }
+  const decks = await ctx.env.DB.prepare("SELECT slot, morty_ids FROM decks WHERE user_id = ?").bind(user.id).all<{ slot: number; morty_ids: string }>();
+  for (const d of decks.results ?? []) {
+    const list = safeJson(d.morty_ids, []) as string[];
+    const next = list.filter((x) => !ids.includes(x)).map((x) => (x === targetId && replaceWith ? replaceWith : x));
+    if (JSON.stringify(next) !== JSON.stringify(list)) stmts.push(ctx.env.DB.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND slot = ?").bind(JSON.stringify(next), user.id, d.slot));
+  }
+  await ctx.env.DB.batch(stmts);
+  const state = await deckState(ctx.env, user.id);
+  const dict = ownedMortyDict(result);
+  return json({ removed, ...(replaceWith ? { created: dict } : { modified: dict }), decks: state.decks });
 }
