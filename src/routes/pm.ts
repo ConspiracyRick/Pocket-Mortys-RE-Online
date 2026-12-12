@@ -960,7 +960,7 @@ export async function battleWild(ctx: Ctx): Promise<Response> {
 export async function battleReady(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
   const bt = await loadBattle(ctx.env, user.id, b.battle_id);
-  if (!bt || bt.st.over) return pmError("BATTLE_NOT_FOUND");
+  if (!bt || bt.st.over) return pmError("BATTLE_ID_INVALID");
   await queueEvent(ctx.env, user.id, "battle_move_timer_started", { battle_id: bt.id, phase_time_remaining: 60, phase_time_total: 60 });
   return json({});
 }
@@ -985,7 +985,7 @@ async function persistBattleMortys(env: Env, userId: string, list: BMorty[]): Pr
 export async function battleMove(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
   const bt = await loadBattle(ctx.env, user.id, b.battle_id);
-  if (!bt || bt.st.over) return pmError("BATTLE_NOT_FOUND");
+  if (!bt || bt.st.over) return pmError("BATTLE_ID_INVALID");
   const st = bt.st;
   const rnd = Math.random;
   const type = String(b.type ?? "").toUpperCase();
@@ -999,17 +999,17 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     outcome = "RUN";
   } else if (type === "SWITCH") {
     const idx = st.player.findIndex((m) => m.id === b.owned_morty_id);
-    if (idx < 0 || st.player[idx].hp <= 0) return pmError("MOVE_INVALID");
+    if (idx < 0 || st.player[idx].hp <= 0) return pmError("MOVE_ID_OWNED_MORTY_INVALID");
     const forced = me.hp <= 0;
     st.pActive = idx;
     me = st.player[idx];
     acts.push({ type: "SWITCH", owned_morty_id: me.id, attacker_player_id: user.id, defender_player_id: enemyId, attacker_morty_datas: [bMortyDict(me)], defender_morty_datas: [bMortyDict(foe)] });
     if (!forced) acts.push(doAttack(foe, me, pickEnemyAttack(foe, rnd), enemyId, user.id, rnd));
   } else if (type === "ATTACK") {
-    if (me.hp <= 0) return pmError("MOVE_INVALID");
+    if (me.hp <= 0) return pmError("OWNED_MORTY_ID_INVALID");
     const moveId = String(b.move_id ?? "");
     const slot = me.attacks.find((a) => a.attack_id === moveId);
-    if (!slot || slot.pp === 0) return pmError("MOVE_INVALID");
+    if (!slot || slot.pp === 0) return pmError("MOVE_ID_ATTACK_INVALID");
     const meFirst = me.spd * stageMul(me.stages.Speed ?? 0) * (me.paralysed ? 0.5 : 1) >= foe.spd * stageMul(foe.stages.Speed ?? 0) * (foe.paralysed ? 0.5 : 1);
     const order: [BMorty, BMorty, string, string, string][] = meFirst
       ? [[me, foe, moveId, user.id, enemyId], [foe, me, pickEnemyAttack(foe, rnd), enemyId, user.id]]
@@ -1023,7 +1023,7 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
       acts.push(doAttack(att, def, atk, aId, dId, rnd));
     }
   } else {
-    return pmError("MOVE_INVALID");
+    return pmError("TYPE");
   }
   // Poison at the end of the turn.
   for (const [m, aId, dId] of [[me, user.id, enemyId], [foe, enemyId, user.id]] as [BMorty, string, string][]) {

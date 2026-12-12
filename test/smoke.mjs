@@ -283,7 +283,7 @@ for (let turn = 0; turn < 60 && ["CONTINUE", "FORCE_SWITCH"].includes(outcome); 
   active = mine.find((m) => m.hp > 0) ?? active;
 }
 assert.ok(["WIN", "LOSE"].includes(outcome), outcome);
-assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_NOT_FOUND");
+assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item, use-item, shiny potion");
 
