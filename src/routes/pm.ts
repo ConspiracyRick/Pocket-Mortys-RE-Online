@@ -1348,3 +1348,112 @@ export async function battleEvents(ctx: Ctx): Promise<Response> {
   const list = await takeEvents(ctx.env, user.id);
   return json({ events: list.map((e) => ({ event: e.event, data: JSON.parse(e.data) })) });
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Friends (NetworkFriendAPI). Friend dicts are MPFriendData: player_id, username, player_avatar_id, level,
+// online (a session that pinged in the last ROOM_ACTIVE seconds), wins, losses (the port keeps no PvP record yet: 0).
+const FRIEND_LIMIT = 50;
+
+type FriendRow = { id: string; username: string; avatar_id: string; mp_xp: number; online: number };
+
+const FRIEND_COLS = `u.id, u.username, u.avatar_id, u.mp_xp,
+  EXISTS (SELECT 1 FROM pm_sessions s WHERE s.user_id = u.id AND s.last_ping > ?) AS online`;
+
+function friendDict(r: FriendRow): Record<string, unknown> {
+  return { player_id: r.id, username: r.username, player_avatar_id: r.avatar_id, level: levelForXp(r.mp_xp ?? 0).level,
+    online: !!r.online, wins: 0, losses: 0 };
+}
+
+async function friendCount(env: Env, userId: string): Promise<number> {
+  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM pm_friends WHERE user_id = ? AND status = 'accepted'").bind(userId).first<{ n: number }>();
+  return r?.n ?? 0;
+}
+
+// POST /pm/session/friend/list {session_id} -> FriendRefreshDataResponse {donation_request, requests_received,
+// requests_sent, friends, limit_friends, poll_period}.
+export async function friendList(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const since = now() - ROOM_ACTIVE;
+  const q = (sql: string) => ctx.env.DB.prepare(sql).bind(since, user.id).all<FriendRow>();
+  const friends = await q(`SELECT ${FRIEND_COLS} FROM pm_friends f JOIN users u ON u.id = f.friend_id WHERE f.user_id = ? AND f.status = 'accepted' ORDER BY u.username`);
+  const sent = await q(`SELECT ${FRIEND_COLS} FROM pm_friends f JOIN users u ON u.id = f.friend_id WHERE f.user_id = ? AND f.status = 'pending' ORDER BY f.created_at`);
+  const received = await q(`SELECT ${FRIEND_COLS} FROM pm_friends f JOIN users u ON u.id = f.user_id WHERE f.friend_id = ? AND f.status = 'pending' ORDER BY f.created_at`);
+  return json({
+    donation_request: null,
+    requests_received: (received.results ?? []).map(friendDict),
+    requests_sent: (sent.results ?? []).map(friendDict),
+    friends: (friends.results ?? []).map(friendDict),
+    limit_friends: FRIEND_LIMIT,
+    poll_period: 30,
+  });
+}
+
+// POST /pm/session/friend/search {session_id, username} -> FriendSearchForUserResponse {player_id, username,
+// player_avatar_id, level}. eFriendSearchForUserError QUERY_INVALID (empty or yourself), FAILED (no such player).
+export async function friendSearch(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const name = typeof b.username === "string" ? b.username.trim() : "";
+  if (!name || name.length > 64) return pmError("QUERY_INVALID");
+  const r = await ctx.env.DB.prepare("SELECT id, username, avatar_id, mp_xp FROM users WHERE username = ? COLLATE NOCASE").bind(name).first<FriendRow>();
+  if (!r) return pmError("FAILED");
+  if (r.id === user.id) return pmError("QUERY_INVALID");
+  return json({ player_id: r.id, username: r.username, player_avatar_id: r.avatar_id, level: levelForXp(r.mp_xp ?? 0).level });
+}
+
+// POST /pm/session/friend/request {session_id, player_id}: sends a friend request (or accepts theirs, if they asked
+// first). eFriendSendRequestError PLAYER_ID_INVALID, FRIEND_DUPLICATE, FRIEND_LIMIT_SELF, FRIEND_LIMIT_OTHER.
+export async function friendRequest(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const to = typeof b.player_id === "string" ? b.player_id : "";
+  if (!to || to === user.id) return pmError("PLAYER_ID_INVALID");
+  const other = await ctx.env.DB.prepare("SELECT id FROM users WHERE id = ?").bind(to).first();
+  if (!other) return pmError("PLAYER_ID_INVALID");
+  const mine = await ctx.env.DB.prepare("SELECT status FROM pm_friends WHERE user_id = ? AND friend_id = ?").bind(user.id, to).first<{ status: string }>();
+  if (mine) return pmError("FRIEND_DUPLICATE");
+  if (await friendCount(ctx.env, user.id) >= FRIEND_LIMIT) return pmError("FRIEND_LIMIT_SELF");
+  if (await friendCount(ctx.env, to) >= FRIEND_LIMIT) return pmError("FRIEND_LIMIT_OTHER");
+  const theirs = await ctx.env.DB.prepare("SELECT status FROM pm_friends WHERE user_id = ? AND friend_id = ?").bind(to, user.id).first<{ status: string }>();
+  if (theirs) {
+    await ctx.env.DB.batch([
+      ctx.env.DB.prepare("UPDATE pm_friends SET status = 'accepted' WHERE user_id = ? AND friend_id = ?").bind(to, user.id),
+      ctx.env.DB.prepare("INSERT INTO pm_friends (user_id, friend_id, status, created_at) VALUES (?, ?, 'accepted', ?)").bind(user.id, to, now()),
+    ]);
+  } else {
+    await ctx.env.DB.prepare("INSERT INTO pm_friends (user_id, friend_id, status, created_at) VALUES (?, ?, 'pending', ?)").bind(user.id, to, now()).run();
+  }
+  return json({});
+}
+
+// POST /pm/session/friend/response {session_id, player_id, approve}: accepts or declines a request received.
+// eFriendRespondToRequestError PLAYER_ID_INVALID (no such request), APPROVE_INVALID, FRIEND_LIMIT_SELF.
+export async function friendResponse(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const from = typeof b.player_id === "string" ? b.player_id : "";
+  if (typeof b.approve !== "boolean") return pmError("APPROVE_INVALID");
+  const req = await ctx.env.DB.prepare("SELECT 1 AS ok FROM pm_friends WHERE user_id = ? AND friend_id = ? AND status = 'pending'").bind(from, user.id).first();
+  if (!req) return pmError("PLAYER_ID_INVALID");
+  if (!b.approve) {
+    await ctx.env.DB.prepare("DELETE FROM pm_friends WHERE user_id = ? AND friend_id = ?").bind(from, user.id).run();
+    return json({});
+  }
+  if (await friendCount(ctx.env, user.id) >= FRIEND_LIMIT) return pmError("FRIEND_LIMIT_SELF");
+  await ctx.env.DB.batch([
+    ctx.env.DB.prepare("UPDATE pm_friends SET status = 'accepted' WHERE user_id = ? AND friend_id = ?").bind(from, user.id),
+    ctx.env.DB.prepare(`INSERT INTO pm_friends (user_id, friend_id, status, created_at) VALUES (?, ?, 'accepted', ?)
+      ON CONFLICT (user_id, friend_id) DO UPDATE SET status = 'accepted'`).bind(user.id, from, now()),
+  ]);
+  return json({});
+}
+
+// POST /pm/session/friend/remove {session_id, player_id}: ends a friendship (or cancels a request sent) both ways.
+// eFriendRemoveError PLAYER_ID_INVALID when there's nothing to remove.
+export async function friendRemove(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const other = typeof b.player_id === "string" ? b.player_id : "";
+  const [a, c] = await ctx.env.DB.batch([
+    ctx.env.DB.prepare("DELETE FROM pm_friends WHERE user_id = ? AND friend_id = ?").bind(user.id, other),
+    ctx.env.DB.prepare("DELETE FROM pm_friends WHERE user_id = ? AND friend_id = ? AND status = 'accepted'").bind(other, user.id),
+  ]);
+  if (!a.meta.changes && !c.meta.changes) return pmError("PLAYER_ID_INVALID");
+  return json({});
+}

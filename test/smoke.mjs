@@ -333,6 +333,36 @@ assert.equal(em.length, 1);
 assert.equal(em[0].data.emote, "poop");
 assert.equal(em[0].data.player_id, uid);
 assert.equal((await post("/pm/session/battle/events", { session_id: sid })).events.filter((e) => e.event === "emote_room").length, 0);
+// friends: search, request, accept, list (online), remove
+const uid2 = sqlite.prepare("SELECT user_id FROM pm_sessions WHERE session_id = ?").get(sid2).user_id;
+const name2 = sqlite.prepare("SELECT username FROM users WHERE id = ?").get(uid2).username;
+assert.equal((await post("/pm/session/friend/search", { session_id: sid, username: "" })).error.code, "QUERY_INVALID");
+assert.equal((await post("/pm/session/friend/search", { session_id: sid, username: "nobody_here_123" })).error.code, "FAILED");
+const found = await post("/pm/session/friend/search", { session_id: sid, username: name2.toUpperCase() });
+assert.equal(found.player_id, uid2); assert.equal(found.username, name2); assert.equal(typeof found.level, "number");
+assert.ok(!(await post("/pm/session/friend/request", { session_id: sid, player_id: uid2 })).error);
+assert.equal((await post("/pm/session/friend/request", { session_id: sid, player_id: uid2 })).error.code, "FRIEND_DUPLICATE");
+assert.equal((await post("/pm/session/friend/request", { session_id: sid, player_id: uid })).error.code, "PLAYER_ID_INVALID");
+let fl1 = await post("/pm/session/friend/list", { session_id: sid });
+assert.equal(fl1.requests_sent.length, 1); assert.equal(fl1.friends.length, 0); assert.equal(fl1.limit_friends, 50);
+let fl2 = await post("/pm/session/friend/list", { session_id: sid2 });
+assert.equal(fl2.requests_received.length, 1); assert.equal(fl2.requests_received[0].player_id, uid);
+assert.equal((await post("/pm/session/friend/response", { session_id: sid2, player_id: uid, approve: "yes" })).error.code, "APPROVE_INVALID");
+assert.ok(!(await post("/pm/session/friend/response", { session_id: sid2, player_id: uid, approve: true })).error);
+fl1 = await post("/pm/session/friend/list", { session_id: sid });
+fl2 = await post("/pm/session/friend/list", { session_id: sid2 });
+assert.equal(fl1.friends.length, 1); assert.equal(fl1.friends[0].player_id, uid2); assert.equal(fl1.friends[0].online, true);
+assert.equal(fl1.requests_sent.length, 0); assert.equal(fl2.friends.length, 1); assert.equal(fl2.requests_received.length, 0);
+assert.ok(!(await post("/pm/session/friend/remove", { session_id: sid2, player_id: uid })).error);
+assert.equal((await post("/pm/session/friend/list", { session_id: sid })).friends.length, 0);
+assert.equal((await post("/pm/session/friend/remove", { session_id: sid2, player_id: uid })).error.code, "PLAYER_ID_INVALID");
+// a request both ways becomes a friendship; a declined one is gone
+assert.ok(!(await post("/pm/session/friend/request", { session_id: sid2, player_id: uid })).error);
+assert.ok(!(await post("/pm/session/friend/response", { session_id: sid, player_id: uid2, approve: false })).error);
+assert.equal((await post("/pm/session/friend/list", { session_id: sid2 })).requests_sent.length, 0);
+assert.ok(!(await post("/pm/session/friend/request", { session_id: sid2, player_id: uid })).error);
+assert.ok(!(await post("/pm/session/friend/request", { session_id: sid, player_id: uid2 })).error);
+assert.equal((await post("/pm/session/friend/list", { session_id: sid })).friends.length, 1);
 // bot trainers: in the room, battle until one side is out, the bot leaves when beaten
 sqlite.prepare("UPDATE owned_mortys SET data = json_set(data, '$.hp', json_extract(data, '$.hp_stat')) WHERE user_id = ? AND json_extract(data, '$.hp_stat') IS NOT NULL").run(uid);
 const bots = (await post("/pm/session/room-users", { session_id: sid })).bots;
@@ -369,7 +399,7 @@ const botAfter = (await post("/pm/session/room-users", { session_id: sid })).bot
 if (out3 === "WIN") assert.equal(botAfter, undefined); else assert.equal(botAfter.state, "WORLD");
 assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
-step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, link, heal, buy-item, use-item, shiny potion");
+step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, friends, link, heal, buy-item, use-item, shiny potion");
 
 assert.equal((await get("/nope")).status, 404);
 assert.equal((await get("/user/login")).status, 405); step("404 / 405");
