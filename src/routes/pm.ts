@@ -290,8 +290,8 @@ export async function joinRoom(ctx: Ctx): Promise<Response> {
     room_udp_port: 0,
     world_id: worldId,
     users: (others.results ?? []).map((o) => ({ player_id: o.id, username: o.username, player_avatar_id: o.avatar_id })),
-    bots: [],
     wild_morties: await wildMortys(ctx.env, worldId),
+    bots: await roomBots(ctx.env, worldId, user.id),
     pickups: [],
     incentive: {},
   });
@@ -317,7 +317,7 @@ export async function position(ctx: Ctx): Promise<Response> {
 export async function roomUsers(ctx: Ctx): Promise<Response> {
   const { user, sessionId } = await requireSession(ctx);
   const me = await ctx.env.DB.prepare("SELECT world_id FROM pm_sessions WHERE session_id = ?").bind(sessionId).first<{ world_id: string | null }>();
-  if (!me?.world_id) return json({ world_id: null, users: [], wild_morties: [] });
+  if (!me?.world_id) return json({ world_id: null, users: [], wild_morties: [], bots: [] });
   const rows = await ctx.env.DB.prepare(
     `SELECT u.id, u.username, u.avatar_id, s.pos_x, s.pos_z, s.facing FROM pm_sessions s JOIN users u ON u.id = s.user_id
      WHERE s.world_id = ? AND s.user_id != ? AND s.last_ping > ? AND s.pos_x IS NOT NULL ORDER BY s.last_ping DESC LIMIT 30`
@@ -326,7 +326,63 @@ export async function roomUsers(ctx: Ctx): Promise<Response> {
     world_id: me.world_id,
     users: (rows.results ?? []).map((r) => ({ player_id: r.id, username: r.username, player_avatar_id: r.avatar_id, x: r.pos_x, z: r.pos_z, direction: r.facing })),
     wild_morties: await wildMortys(ctx.env, me.world_id),
+    bots: await roomBots(ctx.env, me.world_id, user.id),
   });
+}
+
+// Bot trainers per world room (port design; the original's bots and their walking paths came from its servers).
+// Up to BOT_MAX on walked tiles away from players and other nodes, with a name, an avatar, a level near the player
+// who was there when it appeared, and a team of 1-3 Mortys (species fixed; levels set at the battle's start).
+// Beaten bots leave; idle ones move on after BOT_TTL.
+const BOT_MAX = 2;
+const BOT_TTL = 20 * 60;
+const BOT_NAMES = ["Glip Glop", "Squanchy Jr.", "Krombopulos Kevin", "Gearhead Gary", "Morty Wrangler", "Portal Pete", "Plumbus Paula",
+  "Schwifty Sam", "Gazorpazorp Gail", "Bird Brian", "Cromulon Carl", "Meeseeks Mo", "Blips Betty", "Flurbo Frank", "Unity Una", "Tammy T."];
+const BOT_AVATARS = ["AvatarRickDefault", "AvatarRickBeard", "AvatarRickFlatTop", "AvatarRickFourEyes", "AvatarRickMustache", "AvatarRickBald",
+  "AvatarRickSwimmer", "AvatarRickAlien", "AvatarRickAqua", "AvatarRickBubblegum", "AvatarRickNovelist", "AvatarRickDude",
+  "AvatarRickConstruction", "AvatarRickCowboy", "AvatarRickCyclops", "AvatarRickSmooth", "AvatarRickDandy", "AvatarRickEvil"];
+
+type BotRow = { id: string; username: string; avatar_id: string; level: number; team: string; x: number; z: number; state: string };
+
+function botDict(b: BotRow): Record<string, unknown> {
+  return { player_id: b.id, username: b.username, player_avatar_id: b.avatar_id, level: b.level, type: "BOT",
+    state: b.state === "BATTLE" ? "BATTLE" : "WORLD", placement: { coord: [b.x, b.z], direction: "DOWN" }, x: b.x, z: b.z };
+}
+
+export async function roomBots(env: Env, worldId: string, userId: string): Promise<Record<string, unknown>[]> {
+  const t = now();
+  await env.DB.prepare("DELETE FROM pm_bots WHERE world_id = ? AND ((state = 'IDLE' AND created_at < ?) OR (state = 'BATTLE' AND state_at < ?))")
+    .bind(worldId, t - BOT_TTL, t - WILD_BATTLE_TTL).run();
+  const cur = (await env.DB.prepare("SELECT id, username, avatar_id, level, team, x, z, state FROM pm_bots WHERE world_id = ?").bind(worldId).all<BotRow>()).results ?? [];
+  if (cur.length < BOT_MAX) {
+    const tiles = (await env.DB.prepare("SELECT x, z FROM pm_world_tiles WHERE world_id = ? ORDER BY RANDOM() LIMIT 200").bind(worldId).all<{ x: number; z: number }>()).results ?? [];
+    if (tiles.length >= WILD_MIN_TILES) {
+      const players = (await env.DB.prepare("SELECT pos_x, pos_z FROM pm_sessions WHERE world_id = ? AND last_ping > ? AND pos_x IS NOT NULL")
+        .bind(worldId, t - ROOM_ACTIVE).all<{ pos_x: number; pos_z: number }>()).results ?? [];
+      const wild = (await env.DB.prepare("SELECT x, z FROM pm_wild_mortys WHERE world_id = ?").bind(worldId).all<{ x: number; z: number }>()).results ?? [];
+      const taken = [...cur.map((b) => [b.x, b.z]), ...wild.map((w) => [w.x, w.z])];
+      const pool = [...(MP_MORTYS_BY_DIVISION[1] ?? []), ...(MP_MORTYS_BY_DIVISION[2] ?? []), ...(MP_MORTYS_BY_DIVISION[3] ?? [])].filter((id) => MP_MORTYS[id]);
+      const lv = await playerLevel(env, userId);
+      const added: BotRow[] = [];
+      const ins = [];
+      for (const tile of tiles) {
+        if (cur.length + added.length >= BOT_MAX || !pool.length) break;
+        const near = (pts: number[][], d: number) => pts.some(([px, pz]) => Math.abs(px - tile.x) + Math.abs(pz - tile.z) < d);
+        if (near(taken, 3) || near(players.map((p) => [p.pos_x, p.pos_z]), 4)) continue;
+        const team = Array.from({ length: 1 + Math.floor(Math.random() * 3) }, () => pool[Math.floor(Math.random() * pool.length)]);
+        const b: BotRow = { id: "bot-" + randomId(12), username: BOT_NAMES[Math.floor(Math.random() * BOT_NAMES.length)],
+          avatar_id: BOT_AVATARS[Math.floor(Math.random() * BOT_AVATARS.length)], level: Math.max(1, lv - 1 + Math.floor(Math.random() * 3)),
+          team: JSON.stringify(team), x: tile.x, z: tile.z, state: "IDLE" };
+        taken.push([tile.x, tile.z]);
+        added.push(b);
+        ins.push(env.DB.prepare("INSERT INTO pm_bots (id, world_id, username, avatar_id, level, team, x, z, state, created_at, state_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'IDLE', ?, ?)")
+          .bind(b.id, worldId, b.username, b.avatar_id, b.level, b.team, b.x, b.z, t, t));
+      }
+      if (ins.length) await env.DB.batch(ins);
+      cur.push(...added);
+    }
+  }
+  return cur.map(botDict);
 }
 
 // Wild Mortys per world room (port design; the original's spawn rules lived on its servers). Up to WILD_MAX at a time
@@ -1025,6 +1081,37 @@ export async function battleWild(ctx: Ctx): Promise<Response> {
   return json({});
 }
 
+// POST /pm/session/battle/bot {session_id, player_id}: a battle against a room's bot trainer (battle type PvB). Its
+// Mortys are around the level of the player's best Morty. eSendInviteError FAILED when the bot is busy or gone, or
+// the deck has no Morty that can fight.
+export async function battleBot(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const botId = typeof b.player_id === "string" ? b.player_id : "";
+  if (!botId.startsWith("bot-")) return pmError("FAILED");
+  const mine = await playerBattleMortys(ctx.env, user.id);
+  if (!mine.some((m) => m.hp > 0)) return pmError("FAILED");
+  const taken = await ctx.env.DB.prepare("UPDATE pm_bots SET state = 'BATTLE', battle_user = ?, state_at = ? WHERE id = ? AND state = 'IDLE'")
+    .bind(user.id, now(), botId).run();
+  if (!taken.meta.changes) return pmError("FAILED");
+  const bot = await ctx.env.DB.prepare("SELECT id, username, avatar_id, level, team, x, z, state FROM pm_bots WHERE id = ?").bind(botId).first<BotRow>();
+  if (!bot) return pmError("FAILED");
+  const lv = Math.max(...mine.map((m) => m.level));
+  const team = (safeJson(bot.team, []) as string[]).filter((id) => MP_MORTYS[id]);
+  const enemy = (team.length ? team : ["MortyDefault"]).map((id) => battleMorty("botm-" + randomId(8), id, Math.max(1, lv - 2 + Math.floor(Math.random() * 3)), 0, {}, false));
+  const st: BState = { player: mine, pActive: Math.max(0, mine.findIndex((m) => m.hp > 0)), enemy, eActive: 0, turn: 0, wildId: botId, over: false };
+  const id = randomId(16);
+  await ctx.env.DB.prepare("INSERT INTO pm_battles (id, user_id, type, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(id, user.id, "PvB", JSON.stringify(st), now(), now()).run();
+  await queueEvent(ctx.env, user.id, "battle_start", {
+    battle_id: id, battle_type: "PvB",
+    player: { player_id: user.id, owned_morties: mine.map(bMortyDict), active_owned_morty: mine[st.pActive].id, move_log: {} },
+    opponent: { player_id: bot.id, username: bot.username, player_avatar_id: bot.avatar_id, level: bot.level, type: "BOT",
+      owned_morties: enemy.map(bMortyDict), active_owned_morty: enemy[0].id },
+    meta: {},
+  });
+  return json({});
+}
+
 // POST /pm/session/battle/ready {session_id, battle_id}: queues battle_move_timer_started.
 export async function battleReady(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
@@ -1066,7 +1153,9 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   let outcome = "CONTINUE";
   let itemsLeft: { item_id: string; quantity: number } | null = null;
   let caught: BMorty | null = null;
-  if (type === "RUN") {
+  if (type === "RUN" && bt.type === "PvB") {
+    return pmError("TYPE");
+  } else if (type === "RUN") {
     acts.push({ type: "RUN", attacker_player_id: user.id, defender_player_id: enemyId, attacker_morty_datas: [bMortyDict(me)], defender_morty_datas: [bMortyDict(foe)] });
     outcome = "RUN";
   } else if (type === "SWITCH") {
@@ -1168,9 +1257,10 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     playerData.rewards = [reward];
   }
   if (outcome !== "RUN" && outcome !== "CAUGHT") {
+    const nextFoe = st.enemy.findIndex((m) => m.hp > 0);
     if (foe.hp <= 0) {
-      outcome = "WIN";
-      const xp = Math.floor(((MP_MORTYS[foe.morty_id]?.[5] ?? 50) * foe.level) / 7);
+      outcome = nextFoe < 0 ? "WIN" : "CONTINUE";
+      const xp = Math.floor(((MP_MORTYS[foe.morty_id]?.[5] ?? 50) * foe.level) / 7) * (bt.type === "PvB" ? 1.5 : 1) | 0;
       me.xp += xp;
       while (me.level < 100 && me.xp >= me.level * me.level * me.level) {
         me.level++;
@@ -1187,6 +1277,13 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
       await ctx.env.DB.prepare("UPDATE users SET mp_xp = mp_xp + ? WHERE id = ?").bind(xp, user.id).run();
       playerData.xp_datas = [{ owned_morty_id: me.id, xp_gained: xp, level: me.level, xp: me.xp }];
       playerData.player_xp_datas = { xp_gained: xp };
+      if (nextFoe >= 0) {
+        // A trainer sends out its next Morty.
+        st.eActive = nextFoe;
+        const next = st.enemy[nextFoe];
+        acts.push({ type: "SWITCH", owned_morty_id: next.id, attacker_player_id: enemyId, defender_player_id: user.id, attacker_morty_datas: [bMortyDict(next)], defender_morty_datas: [bMortyDict(me)] });
+        if (me.hp <= 0) outcome = st.player.some((m) => m.hp > 0) ? "FORCE_SWITCH" : "LOSE";
+      }
     } else if (me.hp <= 0) {
       outcome = st.player.some((m) => m.hp > 0) ? "FORCE_SWITCH" : "LOSE";
     }
@@ -1198,6 +1295,11 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   if (st.over) {
     await ctx.env.DB.prepare("DELETE FROM pm_battles WHERE id = ?").bind(bt.id).run();
     // The room's wild Morty: beaten ones leave the world, otherwise it's free again.
+    if (st.wildId && st.wildId.startsWith("bot-")) {
+      await (outcome === "WIN"
+        ? ctx.env.DB.prepare("DELETE FROM pm_bots WHERE id = ?").bind(st.wildId)
+        : ctx.env.DB.prepare("UPDATE pm_bots SET state = 'IDLE', battle_user = NULL, state_at = ? WHERE id = ?").bind(now(), st.wildId)).run();
+    }
     if (st.wildId && st.wildId.startsWith("wild-")) {
       await (outcome === "WIN" || outcome === "CAUGHT"
         ? ctx.env.DB.prepare("DELETE FROM pm_wild_mortys WHERE id = ?").bind(st.wildId)

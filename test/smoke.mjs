@@ -324,9 +324,43 @@ if (tr2.outcome === "CONTINUE") {
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM owned_mortys WHERE user_id = ?").get(uid).n, owned0 + 1);
   assert.equal((await post("/pm/session/room-users", { session_id: sid })).wild_morties.find((w) => w.wild_morty_id === wild2.wild_morty_id), undefined);
 }
+// bot trainers: in the room, battle until one side is out, the bot leaves when beaten
+sqlite.prepare("UPDATE owned_mortys SET data = json_set(data, '$.hp', json_extract(data, '$.hp_stat')) WHERE user_id = ? AND json_extract(data, '$.hp_stat') IS NOT NULL").run(uid);
+const bots = (await post("/pm/session/room-users", { session_id: sid })).bots;
+assert.equal(bots.length, 2);
+assert.ok(bots.every((b) => b.player_id.startsWith("bot-") && b.type === "BOT" && b.username && b.player_avatar_id && b.state === "WORLD"));
+const bot = bots[0];
+assert.equal((await post("/pm/session/battle/bot", { session_id: sid, player_id: "bot-nope" })).error.code, "FAILED");
+assert.ok(!(await post("/pm/session/battle/bot", { session_id: sid, player_id: bot.player_id })).error);
+assert.equal((await post("/pm/session/battle/bot", { session_id: sid2, player_id: bot.player_id })).error.code, "FAILED");
+const bs3 = (await post("/pm/session/battle/events", { session_id: sid })).events.find((e) => e.event === "battle_start").data;
+assert.equal(bs3.battle_type, "PvB");
+assert.equal(bs3.opponent.player_id, bot.player_id);
+assert.equal(bs3.opponent.username, bot.username);
+const botTeam = bs3.opponent.owned_morties.length;
+assert.ok(botTeam >= 1 && botTeam <= 3);
+assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs3.battle_id, type: "RUN" })).error.code, "TYPE");
+let act3 = bs3.player.owned_morties.find((m) => m.owned_morty_id === bs3.player.active_owned_morty);
+let out3 = "CONTINUE", foeSwitches = 0;
+for (let turn = 0; turn < 150 && ["CONTINUE", "FORCE_SWITCH"].includes(out3); turn++) {
+  const body = out3 === "FORCE_SWITCH"
+    ? { session_id: sid, battle_id: bs3.battle_id, type: "SWITCH", owned_morty_id: act3.owned_morty_id }
+    : { session_id: sid, battle_id: bs3.battle_id, type: "ATTACK", owned_morty_id: act3.owned_morty_id, move_id: (act3.owned_attacks.find((a) => a.pp !== 0) ?? { attack_id: "AttackStruggle" }).attack_id };
+  const r = await post("/pm/session/battle/move", body);
+  assert.ok(!r.error, JSON.stringify(r));
+  const tr = (await post("/pm/session/battle/events", { session_id: sid })).events.find((e) => e.event === "battle_turn_result").data;
+  foeSwitches += tr.turn_datas.filter((a) => a.type === "SWITCH" && a.attacker_player_id === bot.player_id).length;
+  out3 = tr.outcome;
+  const mine = tr.player_datas[uid].owned_morties;
+  act3 = mine.find((m) => m.hp > 0 && m.owned_attacks.some((a) => a.pp !== 0)) ?? mine.find((m) => m.hp > 0) ?? act3;
+}
+assert.ok(["WIN", "LOSE"].includes(out3), out3);
+if (out3 === "WIN") assert.equal(foeSwitches, botTeam - 1);
+const botAfter = (await post("/pm/session/room-users", { session_id: sid })).bots.find((b) => b.player_id === bot.player_id);
+if (out3 === "WIN") assert.equal(botAfter, undefined); else assert.equal(botAfter.state, "WORLD");
 assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
-step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, link, heal, buy-item, use-item, shiny potion");
+step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, link, heal, buy-item, use-item, shiny potion");
 
 assert.equal((await get("/nope")).status, 404);
 assert.equal((await get("/user/login")).status, 405); step("404 / 405");
