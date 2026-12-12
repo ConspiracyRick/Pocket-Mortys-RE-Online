@@ -165,7 +165,7 @@ export function levelForXp(xp: number): { level: number; lower: number; upper: n
 // POST /pm/session/player-details {session_id, include: [..]} in the original's shape (MPPlayerData.SetFromDict
 // and MPUserData.SetFromDict): player_id, username, level, streak, player_avatar_id, xp / xp_lower / xp_upper,
 // coins, coupons, permits, decks [{deck_id, owned_morty_ids}], active_deck_id, decks_owned, morty_slots,
-// owned_avatars, tags, and the owned Mortys.
+// owned_avatars, tags, the owned Mortys and the multiplayer bag (owned_items).
 export async function playerDetails(ctx: Ctx): Promise<Response> {
   const { user } = await requireSession(ctx);
   const extra = await ctx.env.DB.prepare("SELECT mp_xp, mp_streak FROM users WHERE id = ?").bind(user.id).first<{ mp_xp: number; mp_streak: number }>();
@@ -196,6 +196,7 @@ export async function playerDetails(ctx: Ctx): Promise<Response> {
     morty_slots: 750,
     owned_avatars: [{ player_avatar_id: user.avatar_id }],
     tags: [],
+    owned_items: await ownedItems(ctx.env, user.id),
     // MPOpponentData.SetFromDict reads "owned_morties"; "morties" is kept for older clients.
     owned_morties: (mortys.results ?? []).map(ownedMortyDict),
     morties: (mortys.results ?? []).map(ownedMortyDict),
@@ -313,4 +314,55 @@ export async function sessionToken(ctx: Ctx): Promise<Response> {
   const { user } = await requireSession(ctx);
   const token = await createSession(ctx.env, user.id, "windows");
   return json({ ok: true, token, user: { id: user.id, username: user.username, avatar_id: user.avatar_id, coins: user.coins, coupons: user.coupons } });
+}
+
+// The multiplayer shop, from the v2.41.0 mpdata ItemInfo: the items with store_level >= 0, the player level that
+// unlocks each, and its price (cost in coins, mp_premium_cost in coupons). v2.41.0 ships every price as 0.
+const MP_SHOP: Record<string, { storeLevel: number; cost: number; premiumCost: number }> = {
+  ItemShinyPotion: { storeLevel: 0, cost: 0, premiumCost: 0 },
+  ItemMortyChip: { storeLevel: 0, cost: 0, premiumCost: 0 },
+  ItemSerum: { storeLevel: 0, cost: 0, premiumCost: 0 },
+  ItemGreatSerum: { storeLevel: 4, cost: 0, premiumCost: 0 },
+  ItemSensationalSerum: { storeLevel: 10, cost: 0, premiumCost: 0 },
+  ItemPoisonCure: { storeLevel: 0, cost: 0, premiumCost: 0 },
+  ItemParalysisCure: { storeLevel: 0, cost: 0, premiumCost: 0 },
+  ItemPlutonicRock: { storeLevel: 0, cost: 0, premiumCost: 0 },
+  ItemPurePlutonicRock: { storeLevel: 7, cost: 0, premiumCost: 0 },
+};
+const MP_ITEM_LIMIT = 99; // port cap per item (the original's came from the live servers)
+
+async function ownedItems(env: Env, userId: string): Promise<{ item_id: string; quantity: number }[]> {
+  const rows = await env.DB.prepare("SELECT item_id, quantity FROM pm_items WHERE user_id = ? AND quantity > 0 ORDER BY item_id")
+    .bind(userId).all<{ item_id: string; quantity: number }>();
+  return rows.results ?? [];
+}
+
+// POST /pm/session/buy-item {session_id, item_id} -> BuyItemResponse {coins, coupons, result: {item_id, quantity}}.
+// Errors from eBuyItemError: ITEM_ID_INVALID, PLAYER_LEVEL, INSUFFICIENT_COINS, INSUFFICIENT_COUPONS, ITEM_LIMIT.
+export async function buyItem(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const itemId = typeof b.item_id === "string" ? b.item_id : "";
+  const shop = Object.prototype.hasOwnProperty.call(MP_SHOP, itemId) ? MP_SHOP[itemId] : undefined;
+  if (!shop) return pmError("ITEM_ID_INVALID");
+  const extra = await ctx.env.DB.prepare("SELECT mp_xp FROM users WHERE id = ?").bind(user.id).first<{ mp_xp: number }>();
+  if (levelForXp(extra?.mp_xp ?? 0).level < shop.storeLevel) return pmError("PLAYER_LEVEL");
+  if (user.coins < shop.cost) return pmError("INSUFFICIENT_COINS");
+  if (user.coupons < shop.premiumCost) return pmError("INSUFFICIENT_COUPONS");
+  const have = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?")
+    .bind(user.id, itemId).first<{ quantity: number }>();
+  const quantity = (have?.quantity ?? 0) + 1;
+  if (quantity > MP_ITEM_LIMIT) return pmError("ITEM_LIMIT");
+  // The balance checks are repeated in the UPDATE so two buys at once can't overspend.
+  const [paid] = await ctx.env.DB.batch([
+    ctx.env.DB.prepare("UPDATE users SET coins = coins - ?, coupons = coupons - ? WHERE id = ? AND coins >= ? AND coupons >= ?")
+      .bind(shop.cost, shop.premiumCost, user.id, shop.cost, shop.premiumCost),
+  ]);
+  if (!paid.meta.changes) return pmError("INSUFFICIENT_COINS");
+  await ctx.env.DB.prepare(
+    `INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, 1)
+     ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = quantity + 1`
+  ).bind(user.id, itemId).run();
+  const after = await ctx.env.DB.prepare("SELECT coins, coupons FROM users WHERE id = ?").bind(user.id).first<{ coins: number; coupons: number }>();
+  const row = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?").bind(user.id, itemId).first<{ quantity: number }>();
+  return json({ coins: after?.coins ?? 0, coupons: after?.coupons ?? 0, result: { item_id: itemId, quantity: row?.quantity ?? quantity } });
 }

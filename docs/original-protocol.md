@@ -45,7 +45,7 @@ The RE Online Worker serves this protocol under `/pm`. Status: **done** = implem
 | NetworkPlayerAPI | HealActiveMortyDeck | `/session/heal` | session_id | done |
 | NetworkPlayerAPI | UseItem | `/session/use-item` | session_id, owned_morty_id, item_id | |
 | NetworkPlayerAPI | UseGeneralItem | `/session/use-general-item` | session_id, item_id | |
-| NetworkPlayerAPI | BuyItem | `/session/buy-item` | session_id, item_id | |
+| NetworkPlayerAPI | BuyItem | `/session/buy-item` | session_id, item_id | done |
 | NetworkPlayerAPI | CraftRecipe | `/session/recipe/use` | session_id, recipe_id | |
 | NetworkPlayerAPI | BuyAvatar | `/session/player-avatar/buy` | session_id, player_avatar_id | |
 | NetworkPlayerAPI | UseAvatar | `/session/player-avatar/set-active` | session_id, player_avatar_id | |

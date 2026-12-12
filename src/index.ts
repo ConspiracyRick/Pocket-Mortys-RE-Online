@@ -76,6 +76,7 @@ const routes: [string, string, Handler][] = [
   ["POST", "/pm/session/room-users", pm.roomUsers],
   ["POST", "/pm/session/token", pm.sessionToken],
   ["POST", "/pm/session/heal", pm.heal],
+  ["POST", "/pm/session/buy-item", pm.buyItem],
 ];
 
 const CORS = {

@@ -198,9 +198,15 @@ assert.ok((await post("/session/deck/edit", { slot: 0, mortyIds: [hu.ids[0]], ac
 const hl = await post("/pm/session/heal", { session_id: sid });
 assert.equal(hl.streak, 0); assert.equal(hl.owned_morties.length, 1);
 assert.deepEqual([hl.owned_morties[0].owned_morty_id, hl.owned_morties[0].hp, hl.owned_morties[0].is_poisoned, hl.owned_morties[0].owned_attacks[0].pp], [hu.ids[0], 40, false, 10]);
+const bi = await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemSerum" });
+assert.deepEqual(bi.result, { item_id: "ItemSerum", quantity: 1 }); assert.equal(typeof bi.coins, "number");
+assert.equal((await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemSerum" })).result.quantity, 2);
+assert.equal((await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemPureSerum" })).error.code, "ITEM_ID_INVALID");
+assert.equal((await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemSensationalSerum" })).error.code, "PLAYER_LEVEL");
 const pd2 = await post("/pm/session/player-details", { session_id: sid });
 assert.equal(pd2.owned_morties[0].hp, 40); assert.equal(pd2.streak, 0);
-step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal");
+assert.deepEqual(pd2.owned_items, [{ item_id: "ItemSerum", quantity: 2 }]);
+step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item");
 
 assert.equal((await get("/nope")).status, 404);
 assert.equal((await get("/user/login")).status, 405); step("404 / 405");
