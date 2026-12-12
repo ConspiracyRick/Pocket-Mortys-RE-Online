@@ -260,11 +260,22 @@ else { assert.equal(gp.result.filter((r) => r.type === "MORTY").length, 3); asse
 assert.equal((await post("/pm/session/gacha", { session_id: sid, gacha_id: "nope" })).error.code, "FAILED");
 // multiplayer battle against a wild Morty: battle_start -> ready -> timer -> moves until it ends
 await post("/pm/session/battle/events", { session_id: sid });
-assert.ok(!(await post("/pm/session/battle/wild_morty", { session_id: sid, wild_morty_id: "wm-1" })).error);
+// wild Mortys spawn on tiles players have walked on in the room
+for (let x = 100; x < 110; x++) for (let z = 100; z < 105; z++) await post("/pm/session/position", { session_id: sid, x, z, direction: "UP" });
+const wilds = (await post("/pm/session/room-users", { session_id: sid })).wild_morties;
+assert.equal(wilds.length, 6);
+assert.ok(wilds.every((w) => w.wild_morty_id.startsWith("wild-") && w.state === "AVAILABLE"));
+assert.equal((await post("/pm/session/room-users", { session_id: sid })).wild_morties.length, 6);
+const wild = wilds[0];
+assert.ok(!(await post("/pm/session/battle/wild_morty", { session_id: sid, wild_morty_id: wild.wild_morty_id })).error);
+assert.equal((await post("/pm/session/battle/wild_morty", { session_id: sid2, wild_morty_id: wild.wild_morty_id })).error.code, "FAILED");
+assert.equal((await post("/pm/session/room-users", { session_id: sid })).wild_morties.find((w) => w.wild_morty_id === wild.wild_morty_id).state, "BATTLE");
 let bev = (await post("/pm/session/battle/events", { session_id: sid })).events;
 assert.equal(bev[0].event, "battle_start");
 const bs = bev[0].data;
 assert.equal(bs.battle_type, "PvWM");
+assert.equal(bs.opponent.wild_morty_id, wild.wild_morty_id);
+assert.equal(bs.opponent.morty_id, wild.morty_id);
 assert.ok(bs.player.owned_morties.length >= 1 && bs.opponent.owned_morties.length === 1);
 assert.ok(!(await post("/pm/session/battle/ready", { session_id: sid, battle_id: bs.battle_id })).error);
 bev = (await post("/pm/session/battle/events", { session_id: sid })).events;
@@ -283,9 +294,11 @@ for (let turn = 0; turn < 60 && ["CONTINUE", "FORCE_SWITCH"].includes(outcome); 
   active = mine.find((m) => m.hp > 0) ?? active;
 }
 assert.ok(["WIN", "LOSE"].includes(outcome), outcome);
+const after = (await post("/pm/session/room-users", { session_id: sid })).wild_morties.find((w) => w.wild_morty_id === wild.wild_morty_id);
+if (outcome === "WIN") assert.equal(after, undefined); else assert.equal(after.state, "AVAILABLE");
 assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
-step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item, use-item, shiny potion");
+step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, link, heal, buy-item, use-item, shiny potion");
 
 assert.equal((await get("/nope")).status, 404);
 assert.equal((await get("/user/login")).status, 405); step("404 / 405");

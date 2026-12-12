@@ -291,7 +291,7 @@ export async function joinRoom(ctx: Ctx): Promise<Response> {
     world_id: worldId,
     users: (others.results ?? []).map((o) => ({ player_id: o.id, username: o.username, player_avatar_id: o.avatar_id })),
     bots: [],
-    wild_morties: [],
+    wild_morties: await wildMortys(ctx.env, worldId),
     pickups: [],
     incentive: {},
   });
@@ -304,8 +304,12 @@ export async function position(ctx: Ctx): Promise<Response> {
   if (!Number.isInteger(x) || !Number.isInteger(z) || Math.abs(x) > 10000 || Math.abs(z) > 10000) return pmError("FAILED");
   const dir = typeof b.direction === "string" ? b.direction.slice(0, 8) : "DOWN";
   const t = now();
-  await ctx.env.DB.prepare("UPDATE pm_sessions SET pos_x = ?, pos_z = ?, facing = ?, pos_at = ?, last_ping = ? WHERE session_id = ?")
-    .bind(x, z, dir, t, t, sessionId).run();
+  await ctx.env.DB.batch([
+    ctx.env.DB.prepare("UPDATE pm_sessions SET pos_x = ?, pos_z = ?, facing = ?, pos_at = ?, last_ping = ? WHERE session_id = ?")
+      .bind(x, z, dir, t, t, sessionId),
+    ctx.env.DB.prepare("INSERT OR IGNORE INTO pm_world_tiles (world_id, x, z) SELECT world_id, ?, ? FROM pm_sessions WHERE session_id = ? AND world_id IS NOT NULL")
+      .bind(x, z, sessionId),
+  ]);
   return json({});
 }
 
@@ -313,7 +317,7 @@ export async function position(ctx: Ctx): Promise<Response> {
 export async function roomUsers(ctx: Ctx): Promise<Response> {
   const { user, sessionId } = await requireSession(ctx);
   const me = await ctx.env.DB.prepare("SELECT world_id FROM pm_sessions WHERE session_id = ?").bind(sessionId).first<{ world_id: string | null }>();
-  if (!me?.world_id) return json({ world_id: null, users: [] });
+  if (!me?.world_id) return json({ world_id: null, users: [], wild_morties: [] });
   const rows = await ctx.env.DB.prepare(
     `SELECT u.id, u.username, u.avatar_id, s.pos_x, s.pos_z, s.facing FROM pm_sessions s JOIN users u ON u.id = s.user_id
      WHERE s.world_id = ? AND s.user_id != ? AND s.last_ping > ? AND s.pos_x IS NOT NULL ORDER BY s.last_ping DESC LIMIT 30`
@@ -321,7 +325,54 @@ export async function roomUsers(ctx: Ctx): Promise<Response> {
   return json({
     world_id: me.world_id,
     users: (rows.results ?? []).map((r) => ({ player_id: r.id, username: r.username, player_avatar_id: r.avatar_id, x: r.pos_x, z: r.pos_z, direction: r.facing })),
+    wild_morties: await wildMortys(ctx.env, me.world_id),
   });
+}
+
+// Wild Mortys per world room (port design; the original's spawn rules lived on its servers). Up to WILD_MAX at a time
+// on tiles players have walked on, at least 3 tiles from anyone present; idle ones move on after WILD_TTL seconds and
+// a battle that was left hanging frees its Morty after WILD_BATTLE_TTL. Species come from divisions 1-2.
+const WILD_MAX = 6;
+const WILD_MIN_TILES = 25;
+const WILD_TTL = 15 * 60;
+const WILD_BATTLE_TTL = 10 * 60;
+
+type WildRow = { id: string; morty_id: string; variant: number; x: number; z: number; state: string };
+
+function wildDict(w: WildRow): Record<string, unknown> {
+  return { wild_morty_id: w.id, morty_id: w.morty_id, variant: w.variant, state: w.state === "BATTLE" ? "BATTLE" : "AVAILABLE", type: "WILD_MORTY",
+    placement: { x: w.x, z: w.z }, x: w.x, z: w.z };
+}
+
+export async function wildMortys(env: Env, worldId: string): Promise<Record<string, unknown>[]> {
+  const t = now();
+  await env.DB.prepare("DELETE FROM pm_wild_mortys WHERE world_id = ? AND ((state = 'IDLE' AND created_at < ?) OR (state = 'BATTLE' AND state_at < ?))")
+    .bind(worldId, t - WILD_TTL, t - WILD_BATTLE_TTL).run();
+  const cur = (await env.DB.prepare("SELECT id, morty_id, variant, x, z, state FROM pm_wild_mortys WHERE world_id = ?").bind(worldId).all<WildRow>()).results ?? [];
+  if (cur.length < WILD_MAX) {
+    const tiles = (await env.DB.prepare("SELECT x, z FROM pm_world_tiles WHERE world_id = ? ORDER BY RANDOM() LIMIT 200").bind(worldId).all<{ x: number; z: number }>()).results ?? [];
+    if (tiles.length >= WILD_MIN_TILES) {
+      const players = (await env.DB.prepare("SELECT pos_x, pos_z FROM pm_sessions WHERE world_id = ? AND last_ping > ? AND pos_x IS NOT NULL")
+        .bind(worldId, t - ROOM_ACTIVE).all<{ pos_x: number; pos_z: number }>()).results ?? [];
+      const pool = [...(MP_MORTYS_BY_DIVISION[1] ?? []), ...(MP_MORTYS_BY_DIVISION[2] ?? [])].filter((id) => MP_MORTYS[id]);
+      const taken = cur.map((w) => [w.x, w.z]);
+      const ins = [];
+      const added: WildRow[] = [];
+      for (const tile of tiles) {
+        if (cur.length + ins.length >= WILD_MAX || !pool.length) break;
+        const near = (pts: number[][], d: number) => pts.some(([px, pz]) => Math.abs(px - tile.x) + Math.abs(pz - tile.z) < d);
+        if (near(taken, 3) || near(players.map((p) => [p.pos_x, p.pos_z]), 3)) continue;
+        const w: WildRow = { id: "wild-" + randomId(12), morty_id: pool[Math.floor(Math.random() * pool.length)], variant: Math.random() < 1 / 100 ? 1 : 0, x: tile.x, z: tile.z, state: "IDLE" };
+        taken.push([tile.x, tile.z]);
+        added.push(w);
+        ins.push(env.DB.prepare("INSERT INTO pm_wild_mortys (id, world_id, morty_id, variant, x, z, state, created_at, state_at) VALUES (?, ?, ?, ?, ?, ?, 'IDLE', ?, ?)")
+          .bind(w.id, worldId, w.morty_id, w.variant, w.x, w.z, t, t));
+      }
+      if (ins.length) await env.DB.batch(ins);
+      cur.push(...added);
+    }
+  }
+  return cur.map(wildDict);
 }
 
 // POST /pm/session/token {session_id} -> {ok, token, user}: a normal API token for the session's account, so the
@@ -938,11 +989,21 @@ export async function battleWild(ctx: Ctx): Promise<Response> {
   const mine = await playerBattleMortys(ctx.env, user.id);
   if (!mine.some((m) => m.hp > 0)) return pmError("FAILED");
   const lv = Math.max(...mine.map((m) => m.level));
-  const wildKey = typeof b.wild_morty_id === "string" ? b.wild_morty_id : null;
+  const wildKey = typeof b.wild_morty_id === "string" && b.wild_morty_id ? b.wild_morty_id : null;
   const pool = [...(MP_MORTYS_BY_DIVISION[1] ?? []), ...(MP_MORTYS_BY_DIVISION[2] ?? [])].filter((id) => MP_MORTYS[id]);
-  const mortyId = pool[Math.floor(Math.random() * pool.length)] ?? "MortyDefault";
+  let mortyId = pool[Math.floor(Math.random() * pool.length)] ?? "MortyDefault";
+  let variant = 0;
+  if (wildKey && wildKey.startsWith("wild-")) {
+    // A wild Morty from the room: it has to be free; it's held for this player until the battle ends.
+    const taken = await ctx.env.DB.prepare("UPDATE pm_wild_mortys SET state = 'BATTLE', battle_user = ?, state_at = ? WHERE id = ? AND state = 'IDLE'")
+      .bind(user.id, now(), wildKey).run();
+    if (!taken.meta.changes) return pmError("FAILED");
+    const row = await ctx.env.DB.prepare("SELECT morty_id, variant FROM pm_wild_mortys WHERE id = ?").bind(wildKey).first<{ morty_id: string; variant: number }>();
+    if (row && MP_MORTYS[row.morty_id]) { mortyId = row.morty_id; variant = Number(row.variant) || 0; }
+  }
   const level = Math.max(1, lv - 2 + Math.floor(Math.random() * 3));
   const enemy = battleMorty("wild-" + randomId(8), mortyId, level, 0, {}, false);
+  enemy.variant = variant;
   const st: BState = { player: mine, pActive: Math.max(0, mine.findIndex((m) => m.hp > 0)), enemy: [enemy], eActive: 0, turn: 0, wildId: wildKey, over: false };
   const id = randomId(16);
   await ctx.env.DB.prepare("INSERT INTO pm_battles (id, user_id, type, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
@@ -1060,7 +1121,15 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   st.over = outcome === "WIN" || outcome === "LOSE" || outcome === "RUN";
   await ctx.env.DB.prepare("UPDATE pm_battles SET state = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(st), now(), bt.id).run();
   await persistBattleMortys(ctx.env, user.id, st.player);
-  if (st.over) await ctx.env.DB.prepare("DELETE FROM pm_battles WHERE id = ?").bind(bt.id).run();
+  if (st.over) {
+    await ctx.env.DB.prepare("DELETE FROM pm_battles WHERE id = ?").bind(bt.id).run();
+    // The room's wild Morty: beaten ones leave the world, otherwise it's free again.
+    if (st.wildId && st.wildId.startsWith("wild-")) {
+      await (outcome === "WIN"
+        ? ctx.env.DB.prepare("DELETE FROM pm_wild_mortys WHERE id = ?").bind(st.wildId)
+        : ctx.env.DB.prepare("UPDATE pm_wild_mortys SET state = 'IDLE', battle_user = NULL, state_at = ? WHERE id = ?").bind(now(), st.wildId)).run();
+    }
+  }
   await queueEvent(ctx.env, user.id, "battle_turn_result", {
     battle_id: bt.id, outcome, battle_abandoned: false, turn_datas: acts,
     player_datas: { [user.id]: { ...playerData, owned_morties: st.player.map(bMortyDict) }, [enemyId]: { owned_morties: st.enemy.map(bMortyDict) } },
