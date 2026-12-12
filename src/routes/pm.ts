@@ -329,7 +329,7 @@ const MP_SHOP: Record<string, { storeLevel: number; cost: number; premiumCost: n
   ItemPlutonicRock: { storeLevel: 0, cost: 0, premiumCost: 0 },
   ItemPurePlutonicRock: { storeLevel: 7, cost: 0, premiumCost: 0 },
 };
-const MP_ITEM_LIMIT = 99; // port cap per item (the original's came from the live servers)
+const MP_ITEM_LIMIT = 10; // MPItemDefs.kMaxIndividualItemCountInBag (the client refuses an 11th too)
 
 async function ownedItems(env: Env, userId: string): Promise<{ item_id: string; quantity: number }[]> {
   const rows = await env.DB.prepare("SELECT item_id, quantity FROM pm_items WHERE user_id = ? AND quantity > 0 ORDER BY item_id")
