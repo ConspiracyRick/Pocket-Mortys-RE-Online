@@ -250,6 +250,14 @@ assert.equal((await post("/pm/session/owned_morties/absorb", { session_id: sid, 
 const ab2 = await post("/pm/session/owned_morties/absorb", { session_id: sid, owned_morty_id: sc.ids[0], absorb_owned_morty_ids: [sc.ids[3]] });
 assert.equal(ab2.created.morty_id, "MortyUnkempt");
 assert.ok(ab2.removed.includes(sc.ids[0]));
+// multiplayer Blips & Chitz: the products load; a pull needs coupons; unknown products fail
+const gi = await post("/pm/session/gacha/info", { session_id: sid });
+assert.deepEqual(gi.gacha.map((g) => g.gacha_id), ["GachaMPProduct1", "GachaMPProduct2", "GachaMPProduct3"]);
+assert.equal(gi.drop_rates.length, 3);
+const gp = await post("/pm/session/gacha", { session_id: sid, gacha_id: "GachaMPProduct3" });
+if (gp.error) assert.equal(gp.error.code, "INSUFFICIENT_COUPONS");
+else { assert.equal(gp.result.filter((r) => r.type === "MORTY").length, 3); assert.equal(gp.result.filter((r) => r.type === "ITEM").reduce((a, r) => a + r.amount, 0), 2); }
+assert.equal((await post("/pm/session/gacha", { session_id: sid, gacha_id: "nope" })).error.code, "FAILED");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item, use-item, shiny potion");
 

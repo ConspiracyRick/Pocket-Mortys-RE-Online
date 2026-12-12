@@ -85,6 +85,8 @@ const routes: [string, string, Handler][] = [
   ["POST", "/pm/session/deck/set-active", pm.setActiveDeck],
   ["POST", "/pm/session/deck/edit", pm.editDeck],
   ["POST", "/pm/session/owned_morties/absorb", pm.absorbMortys],
+  ["POST", "/pm/session/gacha/info", pm.gachaInfo],
+  ["POST", "/pm/session/gacha", pm.gachaPull],
 ];
 
 const CORS = {

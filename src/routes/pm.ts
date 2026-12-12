@@ -10,6 +10,7 @@
 // Errors are {"error": {"code": "<ENUM_NAME>"}} with the code taken from the calling API's error enum.
 import { ApiError, Ctx, Env, User, body, createSession, hashPassword, json, now, randomId, setting, sha256 } from "../lib.js";
 import { MP_EVOLUTIONS } from "../mpEvolutions.js";
+import { MP_GACHA_ITEMS, MP_MORTYS_BY_DIVISION } from "../mpGacha.js";
 
 const USERNAME = /^[A-Za-z0-9_\-]{3,20}$/;
 const PING_INTERVAL = 30;   // seconds between client pings
@@ -675,4 +676,94 @@ export async function absorbMortys(ctx: Ctx): Promise<Response> {
   const state = await deckState(ctx.env, user.id);
   const dict = ownedMortyDict(result);
   return json({ removed, ...(replaceWith ? { created: dict } : { modified: dict }), decks: state.decks });
+}
+
+// Multiplayer Blips & Chitz products (the original's live configuration is gone; these mirror the campaign's three
+// tiers): GachaMPProduct1 = 1 rare, GachaMPProduct2 = 1 epic + 1 rare, GachaMPProduct3 = 1 exotic + 2 rare + 2
+// items. Any Morty not covered by a guarantee rolls its division from drop_rates (rare / epic / exotic).
+const MP_GACHA_DROP_RATES = [60, 30, 10];
+const MP_GACHA_PRODUCTS: { id: string; cost: number; content: { quantity: number; reward: "MORTY" | "ITEM"; division?: number }[] }[] = [
+  { id: "GachaMPProduct1", cost: 5, content: [{ quantity: 1, reward: "MORTY", division: 2 }] },
+  { id: "GachaMPProduct2", cost: 10, content: [{ quantity: 1, reward: "MORTY", division: 3 }, { quantity: 1, reward: "MORTY", division: 2 }] },
+  { id: "GachaMPProduct3", cost: 20, content: [{ quantity: 1, reward: "MORTY", division: 4 }, { quantity: 2, reward: "MORTY", division: 2 }, { quantity: 2, reward: "ITEM" }] },
+];
+
+function gachaLevels(playerLevel: number): [number, number] {
+  const lo = Math.max(1, playerLevel - 2);
+  return [lo, Math.min(100, lo + 4)];
+}
+
+async function playerLevel(env: Env, userId: string): Promise<number> {
+  const extra = await env.DB.prepare("SELECT mp_xp FROM users WHERE id = ?").bind(userId).first<{ mp_xp: number }>();
+  return levelForXp(extra?.mp_xp ?? 0).level;
+}
+
+// POST /pm/session/gacha/info {session_id} -> the GachaData JSON (drop_rates, gacha [{gacha_id, cost, level,
+// gacha_content [{quantity, reward, parameters {division_guarantee}}]}]).
+export async function gachaInfo(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const level = gachaLevels(await playerLevel(ctx.env, user.id));
+  return json({
+    drop_rates: MP_GACHA_DROP_RATES,
+    gacha: MP_GACHA_PRODUCTS.map((p) => ({
+      gacha_id: p.id,
+      cost: p.cost,
+      level,
+      gacha_content: p.content.map((c) => ({ quantity: c.quantity, reward: c.reward, parameters: c.division ? { division_guarantee: c.division } : null })),
+    })),
+  });
+}
+
+function pick<T>(list: T[]): T {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+// POST /pm/session/gacha {session_id, gacha_id} -> PlayerUseGachaResponse {coupons, result [MPRewardData dicts]}:
+// pays the coupons and gives the rolled Mortys (into storage) and items. ePullMultiplayerGachaError
+// INSUFFICIENT_COUPONS / FAILED (unknown product).
+export async function gachaPull(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const product = MP_GACHA_PRODUCTS.find((p) => p.id === b.gacha_id);
+  if (!product) return pmError("FAILED");
+  const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?").bind(product.cost, user.id, product.cost).run();
+  if (!paid.meta.changes) return pmError("INSUFFICIENT_COUPONS");
+  const [lo, hi] = gachaLevels(await playerLevel(ctx.env, user.id));
+  const result: Record<string, unknown>[] = [];
+  const stmts = [];
+  const itemGains: Record<string, number> = {};
+  for (const c of product.content) {
+    for (let i = 0; i < c.quantity; i++) {
+      if (c.reward === "ITEM") {
+        const item = pick(MP_GACHA_ITEMS);
+        itemGains[item] = (itemGains[item] ?? 0) + 1;
+        continue;
+      }
+      let division = c.division ?? 2;
+      if (!c.division) {
+        const r = Math.random() * 100;
+        division = r < MP_GACHA_DROP_RATES[0] ? 2 : r < MP_GACHA_DROP_RATES[0] + MP_GACHA_DROP_RATES[1] ? 3 : 4;
+      }
+      const mortyId = pick(MP_MORTYS_BY_DIVISION[division] ?? MP_MORTYS_BY_DIVISION[2]);
+      const level = lo + Math.floor(Math.random() * (hi - lo + 1));
+      const id = crypto.randomUUID();
+      const data = { variant: 0, evolution_points: 0 };
+      stmts.push(ctx.env.DB.prepare("INSERT INTO owned_mortys (id, user_id, morty_id, level, xp, data, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)")
+        .bind(id, user.id, mortyId, level, JSON.stringify(data), now()));
+      result.push({
+        type: "MORTY", morty_id: mortyId, level, variant: "Normal", amount: 1, amount_received: 1, added_to_active_deck: false,
+        owned_morty: ownedMortyDict({ id, morty_id: mortyId, level, xp: 0, data: JSON.stringify(data), locked: 0, mp_locked: 0 }),
+      });
+    }
+  }
+  for (const [item, n] of Object.entries(itemGains)) {
+    stmts.push(ctx.env.DB.prepare(`INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, ?)
+      ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = quantity + excluded.quantity`).bind(user.id, item, n));
+  }
+  if (stmts.length) await ctx.env.DB.batch(stmts);
+  for (const [item, n] of Object.entries(itemGains)) {
+    const row = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?").bind(user.id, item).first<{ quantity: number }>();
+    result.push({ type: "ITEM", item_id: item, amount: n, amount_received: n, quantity: row?.quantity ?? n });
+  }
+  const after = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
+  return json({ coupons: after?.coupons ?? 0, result });
 }
