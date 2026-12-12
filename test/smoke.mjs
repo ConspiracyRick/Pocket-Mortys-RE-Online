@@ -258,6 +258,32 @@ const gp = await post("/pm/session/gacha", { session_id: sid, gacha_id: "GachaMP
 if (gp.error) assert.equal(gp.error.code, "INSUFFICIENT_COUPONS");
 else { assert.equal(gp.result.filter((r) => r.type === "MORTY").length, 3); assert.equal(gp.result.filter((r) => r.type === "ITEM").reduce((a, r) => a + r.amount, 0), 2); }
 assert.equal((await post("/pm/session/gacha", { session_id: sid, gacha_id: "nope" })).error.code, "FAILED");
+// multiplayer battle against a wild Morty: battle_start -> ready -> timer -> moves until it ends
+await post("/pm/session/battle/events", { session_id: sid });
+assert.ok(!(await post("/pm/session/battle/wild_morty", { session_id: sid, wild_morty_id: "wm-1" })).error);
+let bev = (await post("/pm/session/battle/events", { session_id: sid })).events;
+assert.equal(bev[0].event, "battle_start");
+const bs = bev[0].data;
+assert.equal(bs.battle_type, "PvWM");
+assert.ok(bs.player.owned_morties.length >= 1 && bs.opponent.owned_morties.length === 1);
+assert.ok(!(await post("/pm/session/battle/ready", { session_id: sid, battle_id: bs.battle_id })).error);
+bev = (await post("/pm/session/battle/events", { session_id: sid })).events;
+assert.equal(bev[0].event, "battle_move_timer_started");
+let active = bs.player.owned_morties.find((m) => m.owned_morty_id === bs.player.active_owned_morty);
+let outcome = "CONTINUE";
+for (let turn = 0; turn < 60 && ["CONTINUE", "FORCE_SWITCH"].includes(outcome); turn++) {
+  const body = outcome === "FORCE_SWITCH"
+    ? { session_id: sid, battle_id: bs.battle_id, type: "SWITCH", owned_morty_id: active.owned_morty_id }
+    : { session_id: sid, battle_id: bs.battle_id, type: "ATTACK", owned_morty_id: active.owned_morty_id, move_id: active.owned_attacks.find((a) => a.pp !== 0).attack_id };
+  assert.ok(!(await post("/pm/session/battle/move", body)).error);
+  const tr = (await post("/pm/session/battle/events", { session_id: sid })).events.find((e) => e.event === "battle_turn_result").data;
+  assert.ok(tr.turn_datas.length >= 1);
+  outcome = tr.outcome;
+  const mine = tr.player_datas[Object.keys(tr.player_datas)[0]].owned_morties;
+  active = mine.find((m) => m.hp > 0) ?? active;
+}
+assert.ok(["WIN", "LOSE"].includes(outcome), outcome);
+assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_NOT_FOUND");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, link, heal, buy-item, use-item, shiny potion");
 

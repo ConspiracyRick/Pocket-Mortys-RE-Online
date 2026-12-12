@@ -11,6 +11,7 @@
 import { ApiError, Ctx, Env, User, body, createSession, hashPassword, json, now, randomId, setting, sha256 } from "../lib.js";
 import { MP_EVOLUTIONS } from "../mpEvolutions.js";
 import { MP_GACHA_ITEMS, MP_MORTYS_BY_DIVISION } from "../mpGacha.js";
+import { AttackEffect, MP_ATTACKS, MP_MORTYS } from "../mpBattleData.js";
 
 const USERNAME = /^[A-Za-z0-9_\-]{3,20}$/;
 const PING_INTERVAL = 30;   // seconds between client pings
@@ -128,9 +129,18 @@ export async function events(ctx: Ctx): Promise<Response> {
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(enc.encode(`event: session_start\ndata: ${JSON.stringify(start)}\n\n`));
-      timer = setInterval(() => {
-        try { controller.enqueue(enc.encode(`: keep-alive ${now()}\n\n`)); } catch { clearInterval(timer); }
-      }, (KEEP_ALIVE / 3) * 1000);
+      // Queued events (battles) go out within a second; a comment keeps the connection alive in between.
+      let ticks = 0;
+      let busy = false;
+      timer = setInterval(async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          for (const e of await takeEvents(ctx.env, user.id)) controller.enqueue(enc.encode(`event: ${e.event}\ndata: ${e.data}\n\n`));
+          if (++ticks % Math.max(1, Math.floor(KEEP_ALIVE / 3)) === 0) controller.enqueue(enc.encode(`: keep-alive ${now()}\n\n`));
+        } catch { clearInterval(timer); }
+        busy = false;
+      }, 1000);
     },
     cancel() { if (timer) clearInterval(timer); },
   });
@@ -766,4 +776,302 @@ export async function gachaPull(ctx: Ctx): Promise<Response> {
   }
   const after = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
   return json({ coupons: after?.coupons ?? 0, result });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Multiplayer battles (port server). The original pushed battle events over the session's event stream; here they
+// are queued in pm_events and the /pm/session/events stream delivers them. A battle: POST /session/battle/wild_morty
+// (or /battle/bot) -> event battle_start; POST /session/battle/ready -> battle_move_timer_started; POST
+// /session/battle/move -> battle_turn_result (outcome, turn_datas acts, player_datas), until the outcome isn't
+// CONTINUE / ASK_SWITCH / FORCE_SWITCH. The rules are the port's own (the original's lived on its servers):
+// Pokemon-style stats and damage, rock > scissors > paper > rock (x1.5 / x0.67), 1/16 criticals, stat stages,
+// poison (1/8 max HP a turn) and paralysis (1/4 chance to lose the turn).
+
+export async function queueEvent(env: Env, userId: string, event: string, data: unknown): Promise<void> {
+  await env.DB.prepare("INSERT INTO pm_events (user_id, event, data, created_at) VALUES (?, ?, ?, ?)")
+    .bind(userId, event, JSON.stringify(data), now()).run();
+}
+
+// Takes (and deletes) a player's queued events, oldest first.
+export async function takeEvents(env: Env, userId: string): Promise<{ event: string; data: string }[]> {
+  const rows = await env.DB.prepare("SELECT id, event, data FROM pm_events WHERE user_id = ? ORDER BY id LIMIT 50").bind(userId).all<{ id: number; event: string; data: string }>();
+  const list = rows.results ?? [];
+  if (list.length) await env.DB.prepare(`DELETE FROM pm_events WHERE id IN (${list.map(() => "?").join(",")})`).bind(...list.map((r) => r.id)).run();
+  return list;
+}
+
+type BMorty = {
+  id: string; morty_id: string; level: number; xp: number; hp: number; max: number; atk: number; def: number; spd: number;
+  attacks: { attack_id: string; pp: number; pp_stat: number }[]; poisoned: boolean; paralysed: boolean;
+  stages: Record<string, number>; variant: number; owned: boolean;
+};
+type BState = { player: BMorty[]; pActive: number; enemy: BMorty[]; eActive: number; turn: number; wildId: string | null; over: boolean };
+
+const STAT_KEYS = ["Attack", "Defence", "Speed", "Accuracy", "Evasion"];
+
+function statFor(base: number, level: number, hp: boolean): number {
+  return Math.floor((base * 2 * level) / 100) + (hp ? level + 10 : 5);
+}
+
+// The last four attacks a Morty has learned by its level.
+function learnedAttacks(mortyId: string, level: number): string[] {
+  const learn = (MP_MORTYS[mortyId]?.[6] ?? []).filter(([, l]) => l <= level).map(([id]) => id);
+  return learn.slice(-4);
+}
+
+function battleMorty(id: string, mortyId: string, level: number, xp: number, data: Record<string, any>, owned: boolean): BMorty {
+  const base = MP_MORTYS[mortyId] ?? [45, 45, 45, 45, "", 50, []];
+  const max = typeof data.hp_stat === "number" ? data.hp_stat : statFor(base[0], level, true);
+  let attacks: BMorty["attacks"] = [];
+  if (Array.isArray(data.owned_attacks) && data.owned_attacks.length) {
+    attacks = data.owned_attacks.filter((a: any) => a && MP_ATTACKS[a.attack_id]).map((a: any) => {
+      const ps = typeof a.pp_stat === "number" ? a.pp_stat : MP_ATTACKS[a.attack_id][1];
+      return { attack_id: a.attack_id, pp: typeof a.pp === "number" ? a.pp : ps, pp_stat: ps };
+    });
+  }
+  if (!attacks.length) attacks = learnedAttacks(mortyId, level).map((a) => ({ attack_id: a, pp: MP_ATTACKS[a]?.[1] ?? 10, pp_stat: MP_ATTACKS[a]?.[1] ?? 10 }));
+  if (!attacks.length) attacks = [{ attack_id: "AttackStruggle", pp: -1, pp_stat: -1 }];
+  return {
+    id, morty_id: mortyId, level, xp, hp: typeof data.hp === "number" ? Math.min(data.hp, max) : max, max,
+    atk: typeof data.attack_stat === "number" ? data.attack_stat : statFor(base[1], level, false),
+    def: typeof data.defence_stat === "number" ? data.defence_stat : statFor(base[2], level, false),
+    spd: typeof data.speed_stat === "number" ? data.speed_stat : statFor(base[3], level, false),
+    attacks, poisoned: !!data.is_poisoned, paralysed: !!data.is_paralysed, stages: {}, variant: typeof data.variant === "number" ? data.variant : 0, owned,
+  };
+}
+
+// A battle Morty in the MPOpponentMortyData dict shape.
+function bMortyDict(m: BMorty): Record<string, unknown> {
+  return {
+    owned_morty_id: m.id, morty_id: m.morty_id, level: m.level, xp: m.xp, hp: m.hp, hp_stat: m.max,
+    attack_stat: m.atk, defence_stat: m.def, speed_stat: m.spd, is_poisoned: m.poisoned, is_paralysed: m.paralysed,
+    variant: m.variant, owned_attacks: m.attacks.map((a, i) => ({ attack_id: a.attack_id, pp: a.pp, pp_stat: a.pp_stat, position: i })),
+  };
+}
+
+function stageMul(stage: number): number {
+  return stage >= 0 ? (2 + stage) / 2 : 2 / (2 - stage);
+}
+
+function elementMod(attack: string, defender: string): number {
+  const beats: Record<string, string> = { Rock: "Scissors", Scissors: "Paper", Paper: "Rock" };
+  if (!attack || !defender) return 1;
+  if (beats[attack] === defender) return 1.5;
+  if (beats[defender] === attack) return 0.67;
+  return 1;
+}
+
+// One attack, as an MPBattleActAttackData dict; changes the Mortys in place.
+function doAttack(att: BMorty, def: BMorty, attackId: string, attackerId: string, defenderId: string, rnd: () => number): Record<string, unknown> {
+  const info = MP_ATTACKS[attackId] ?? MP_ATTACKS.AttackStruggle;
+  const slot = att.attacks.find((a) => a.attack_id === attackId);
+  if (slot && slot.pp > 0) slot.pp--;
+  const elMod = elementMod(info[0], MP_MORTYS[def.morty_id]?.[4] ?? "");
+  const effects: Record<string, unknown>[] = [];
+  let missed = false;
+  for (const e of info[2] as AttackEffect[]) {
+    const toSelf = !!(e.to_self ?? e.toself);
+    const target = toSelf ? att : def;
+    const acc = typeof e.accuracy === "number" ? e.accuracy : 1;
+    const accurate = !missed && rnd() < acc * stageMul(att.stages.Accuracy ?? 0) / stageMul(target === def ? def.stages.Evasion ?? 0 : 0);
+    if (!accurate && !toSelf && !e.continue_on_miss) missed = true;
+    const fx: Record<string, unknown> = { type: e.type.toUpperCase(), to_self: toSelf, is_accurate: accurate, is_critical: false, damage: 0, amount: 0 };
+    if (accurate && target.hp > 0) {
+      if (e.type === "Hit" || e.type === "Absorb") {
+        const crit = rnd() < 1 / 16;
+        const a = att.atk * stageMul(att.stages.Attack ?? 0);
+        const d = target.def * stageMul(target.stages.Defence ?? 0);
+        let dmg = Math.floor((((2 * att.level) / 5 + 2) * (e.power ?? 40) * a / Math.max(1, d)) / 50 + 2);
+        dmg = Math.max(1, Math.floor(dmg * (toSelf ? 1 : elMod) * (crit ? 1.5 : 1) * (0.85 + rnd() * 0.15)));
+        dmg = Math.min(dmg, target.hp);
+        target.hp -= dmg;
+        fx.is_critical = crit;
+        fx.damage = dmg;
+        if (e.type === "Absorb") att.hp = Math.min(att.max, att.hp + Math.ceil(dmg * (e.percent ?? 0.5)));
+      } else if (e.type === "Stat" && e.stat && STAT_KEYS.includes(e.stat)) {
+        const amt = (e.power ?? e.amount ?? 1) * (toSelf ? 1 : -1);
+        target.stages[e.stat] = Math.max(-6, Math.min(6, (target.stages[e.stat] ?? 0) + amt));
+        fx.stat = e.stat;
+        fx.amount = amt;
+      } else if (e.type === "Poison") {
+        if (!target.poisoned && rnd() < (e.chance ?? 1)) target.poisoned = true; else fx.is_accurate = false;
+      } else if (e.type === "Paralyse") {
+        if (!target.paralysed && rnd() < (e.chance ?? 1)) target.paralysed = true; else fx.is_accurate = false;
+      }
+    }
+    fx.attacker_morty_datas = [bMortyDict(att)];
+    fx.defender_morty_datas = [bMortyDict(def)];
+    effects.push(fx);
+  }
+  return {
+    type: "ATTACK", attacker_player_id: attackerId, defender_player_id: defenderId, attack_id: attackId, element_modifier: elMod,
+    effect_datas: effects, attacker_morty_datas: [bMortyDict(att)], defender_morty_datas: [bMortyDict(def)],
+  };
+}
+
+function pickEnemyAttack(m: BMorty, rnd: () => number): string {
+  const usable = m.attacks.filter((a) => a.pp !== 0);
+  return usable.length ? usable[Math.floor(rnd() * usable.length)].attack_id : "AttackStruggle";
+}
+
+async function loadBattle(env: Env, userId: string, battleId: unknown): Promise<{ id: string; type: string; st: BState } | null> {
+  const row = await env.DB.prepare("SELECT id, type, state FROM pm_battles WHERE id = ? AND user_id = ?").bind(String(battleId ?? ""), userId).first<{ id: string; type: string; state: string }>();
+  return row ? { id: row.id, type: row.type, st: JSON.parse(row.state) } : null;
+}
+
+// The active deck as battle Mortys (only the ones that can still fight count for the start).
+async function playerBattleMortys(env: Env, userId: string): Promise<BMorty[]> {
+  const deck = await env.DB.prepare("SELECT morty_ids FROM decks WHERE user_id = ? AND is_active = 1").bind(userId).first<{ morty_ids: string }>();
+  const ids = (safeJson(deck?.morty_ids ?? "[]", []) as string[]).filter((x) => typeof x === "string");
+  if (!ids.length) return [];
+  const rows = await env.DB.prepare(`SELECT id, morty_id, level, xp, data FROM owned_mortys WHERE user_id = ? AND id IN (${ids.map(() => "?").join(",")})`)
+    .bind(userId, ...ids).all<{ id: string; morty_id: string; level: number; xp: number; data: string }>();
+  const byId = new Map((rows.results ?? []).map((r) => [r.id, r]));
+  return ids.map((id) => byId.get(id)).filter((r): r is NonNullable<typeof r> => !!r).map((r) => battleMorty(r.id, r.morty_id, r.level, r.xp, safeJson(r.data), true));
+}
+
+// POST /pm/session/battle/wild_morty {session_id, wild_morty_id} (and /battle/bot {session_id, player_id}): starts a
+// battle against a wild Morty of the player's level band; answers {} and queues battle_start. eSendInviteError
+// FAILED when the deck has no Morty that can fight.
+export async function battleWild(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const mine = await playerBattleMortys(ctx.env, user.id);
+  if (!mine.some((m) => m.hp > 0)) return pmError("FAILED");
+  const lv = Math.max(...mine.map((m) => m.level));
+  const wildKey = typeof b.wild_morty_id === "string" ? b.wild_morty_id : null;
+  const pool = [...(MP_MORTYS_BY_DIVISION[1] ?? []), ...(MP_MORTYS_BY_DIVISION[2] ?? [])].filter((id) => MP_MORTYS[id]);
+  const mortyId = pool[Math.floor(Math.random() * pool.length)] ?? "MortyDefault";
+  const level = Math.max(1, lv - 2 + Math.floor(Math.random() * 3));
+  const enemy = battleMorty("wild-" + randomId(8), mortyId, level, 0, {}, false);
+  const st: BState = { player: mine, pActive: Math.max(0, mine.findIndex((m) => m.hp > 0)), enemy: [enemy], eActive: 0, turn: 0, wildId: wildKey, over: false };
+  const id = randomId(16);
+  await ctx.env.DB.prepare("INSERT INTO pm_battles (id, user_id, type, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(id, user.id, "PvWM", JSON.stringify(st), now(), now()).run();
+  await queueEvent(ctx.env, user.id, "battle_start", {
+    battle_id: id, battle_type: "PvWM",
+    player: { player_id: user.id, owned_morties: mine.map(bMortyDict), active_owned_morty: mine[st.pActive].id, move_log: {} },
+    opponent: { wild_morty_id: wildKey ?? enemy.id, morty_id: mortyId, owned_morties: [bMortyDict(enemy)], active_owned_morty: enemy.id },
+    meta: {},
+  });
+  return json({});
+}
+
+// POST /pm/session/battle/ready {session_id, battle_id}: queues battle_move_timer_started.
+export async function battleReady(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const bt = await loadBattle(ctx.env, user.id, b.battle_id);
+  if (!bt || bt.st.over) return pmError("BATTLE_NOT_FOUND");
+  await queueEvent(ctx.env, user.id, "battle_move_timer_started", { battle_id: bt.id, phase_time_remaining: 60, phase_time_total: 60 });
+  return json({});
+}
+
+// Saves the player's Mortys (hp, pp, ailments, level / xp) back to owned_mortys.
+async function persistBattleMortys(env: Env, userId: string, list: BMorty[]): Promise<void> {
+  const stmts = [];
+  for (const m of list) {
+    const row = await env.DB.prepare("SELECT data FROM owned_mortys WHERE id = ? AND user_id = ?").bind(m.id, userId).first<{ data: string }>();
+    if (!row) continue;
+    const d = safeJson(row.data);
+    Object.assign(d, { hp: m.hp, hp_stat: m.max, attack_stat: m.atk, defence_stat: m.def, speed_stat: m.spd, is_poisoned: m.poisoned, is_paralysed: m.paralysed,
+      owned_attacks: m.attacks.map((a, i) => ({ attack_id: a.attack_id, pp: a.pp, pp_stat: a.pp_stat, position: i })) });
+    stmts.push(env.DB.prepare("UPDATE owned_mortys SET level = ?, xp = ?, data = ? WHERE id = ? AND user_id = ?").bind(m.level, m.xp, JSON.stringify(d), m.id, userId));
+  }
+  if (stmts.length) await env.DB.batch(stmts);
+}
+
+// POST /pm/session/battle/move {session_id, battle_id, type (ATTACK|SWITCH|RUN|ITEM), owned_morty_id, move_id}:
+// resolves one turn and queues battle_turn_result. Faster Morty first; poison and paralysis apply; a fainted
+// player Morty asks for a switch (FORCE_SWITCH) while others can fight; WIN gives the active Morty and the player XP.
+export async function battleMove(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const bt = await loadBattle(ctx.env, user.id, b.battle_id);
+  if (!bt || bt.st.over) return pmError("BATTLE_NOT_FOUND");
+  const st = bt.st;
+  const rnd = Math.random;
+  const type = String(b.type ?? "").toUpperCase();
+  const acts: Record<string, unknown>[] = [];
+  const enemyId = st.wildId ?? st.enemy[0].id;
+  let me = st.player[st.pActive];
+  const foe = st.enemy[st.eActive];
+  let outcome = "CONTINUE";
+  if (type === "RUN") {
+    acts.push({ type: "RUN", attacker_player_id: user.id, defender_player_id: enemyId, attacker_morty_datas: [bMortyDict(me)], defender_morty_datas: [bMortyDict(foe)] });
+    outcome = "RUN";
+  } else if (type === "SWITCH") {
+    const idx = st.player.findIndex((m) => m.id === b.owned_morty_id);
+    if (idx < 0 || st.player[idx].hp <= 0) return pmError("MOVE_INVALID");
+    const forced = me.hp <= 0;
+    st.pActive = idx;
+    me = st.player[idx];
+    acts.push({ type: "SWITCH", owned_morty_id: me.id, attacker_player_id: user.id, defender_player_id: enemyId, attacker_morty_datas: [bMortyDict(me)], defender_morty_datas: [bMortyDict(foe)] });
+    if (!forced) acts.push(doAttack(foe, me, pickEnemyAttack(foe, rnd), enemyId, user.id, rnd));
+  } else if (type === "ATTACK") {
+    if (me.hp <= 0) return pmError("MOVE_INVALID");
+    const moveId = String(b.move_id ?? "");
+    const slot = me.attacks.find((a) => a.attack_id === moveId);
+    if (!slot || slot.pp === 0) return pmError("MOVE_INVALID");
+    const meFirst = me.spd * stageMul(me.stages.Speed ?? 0) * (me.paralysed ? 0.5 : 1) >= foe.spd * stageMul(foe.stages.Speed ?? 0) * (foe.paralysed ? 0.5 : 1);
+    const order: [BMorty, BMorty, string, string, string][] = meFirst
+      ? [[me, foe, moveId, user.id, enemyId], [foe, me, pickEnemyAttack(foe, rnd), enemyId, user.id]]
+      : [[foe, me, pickEnemyAttack(foe, rnd), enemyId, user.id], [me, foe, moveId, user.id, enemyId]];
+    for (const [att, def, atk, aId, dId] of order) {
+      if (att.hp <= 0 || def.hp <= 0) continue;
+      if (att.paralysed && rnd() < 0.25) {
+        acts.push({ type: "PARALYSED", attack_id: atk, attacker_player_id: aId, defender_player_id: dId, attacker_morty_datas: [bMortyDict(att)], defender_morty_datas: [bMortyDict(def)] });
+        continue;
+      }
+      acts.push(doAttack(att, def, atk, aId, dId, rnd));
+    }
+  } else {
+    return pmError("MOVE_INVALID");
+  }
+  // Poison at the end of the turn.
+  for (const [m, aId, dId] of [[me, user.id, enemyId], [foe, enemyId, user.id]] as [BMorty, string, string][]) {
+    if (outcome === "RUN" || !m.poisoned || m.hp <= 0) continue;
+    m.hp = Math.max(0, m.hp - Math.max(1, Math.floor(m.max / 8)));
+    acts.push({ type: "POISONED", attacker_player_id: aId, defender_player_id: dId, attacker_morty_datas: [bMortyDict(m)], defender_morty_datas: [] });
+  }
+  const playerData: Record<string, unknown> = {};
+  if (outcome !== "RUN") {
+    if (foe.hp <= 0) {
+      outcome = "WIN";
+      const xp = Math.floor(((MP_MORTYS[foe.morty_id]?.[5] ?? 50) * foe.level) / 7);
+      me.xp += xp;
+      while (me.level < 100 && me.xp >= me.level * me.level * me.level) {
+        me.level++;
+        const base = MP_MORTYS[me.morty_id];
+        if (base) {
+          const nm = statFor(base[0], me.level, true);
+          me.hp += nm - me.max;
+          me.max = nm;
+          me.atk = statFor(base[1], me.level, false);
+          me.def = statFor(base[2], me.level, false);
+          me.spd = statFor(base[3], me.level, false);
+        }
+      }
+      await ctx.env.DB.prepare("UPDATE users SET mp_xp = mp_xp + ? WHERE id = ?").bind(xp, user.id).run();
+      playerData.xp_datas = [{ owned_morty_id: me.id, xp_gained: xp, level: me.level, xp: me.xp }];
+      playerData.player_xp_datas = { xp_gained: xp };
+    } else if (me.hp <= 0) {
+      outcome = st.player.some((m) => m.hp > 0) ? "FORCE_SWITCH" : "LOSE";
+    }
+  }
+  st.turn++;
+  st.over = outcome === "WIN" || outcome === "LOSE" || outcome === "RUN";
+  await ctx.env.DB.prepare("UPDATE pm_battles SET state = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(st), now(), bt.id).run();
+  await persistBattleMortys(ctx.env, user.id, st.player);
+  if (st.over) await ctx.env.DB.prepare("DELETE FROM pm_battles WHERE id = ?").bind(bt.id).run();
+  await queueEvent(ctx.env, user.id, "battle_turn_result", {
+    battle_id: bt.id, outcome, battle_abandoned: false, turn_datas: acts,
+    player_datas: { [user.id]: { ...playerData, owned_morties: st.player.map(bMortyDict) }, [enemyId]: { owned_morties: st.enemy.map(bMortyDict) } },
+  });
+  return json({});
+}
+
+// POST /pm/session/battle/events {session_id} -> {events: [{event, data}]}: takes the queued events without the event
+// stream (port helper, used by the tests and by clients that can't keep a stream open).
+export async function battleEvents(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const list = await takeEvents(ctx.env, user.id);
+  return json({ events: list.map((e) => ({ event: e.event, data: JSON.parse(e.data) })) });
 }
