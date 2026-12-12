@@ -130,6 +130,7 @@ which ones are implemented.
 | POST | `/pm/session/heal` | heals the active deck (HP to hp_stat, ailments cleared, PP refilled) and resets the win streak |
 | POST | `/pm/session/buy-item` | `{session_id, item_id}` -> coins, coupons and the new bag count; the v2.41.0 multiplayer shop (store levels from mpdata ItemInfo, all prices 0) |
 | POST | `/pm/session/use-item` | `{session_id, owned_morty_id, item_id}` -> the Morty after a Serum / Halzinger / cure / Plutonic Rock (campaign rules and amounts), and the item's new count |
+| POST | `/pm/session/use-shiny-potion` | `{session_id}` -> spends a Shiny Potion and starts it (30 minutes, port default); player-details lists it under `play_shiny_potion` while it runs |
 | POST | `/pm/session/join-room` | `{session_id, world_id}` -> room with the other players in that world |
 | POST | `/pm/session/position` | `{session_id, x, z, direction}` - the player's tile (stands in for the original's UDP room sync) |
 | POST | `/pm/session/room-users` | `{session_id}` -> the other players in the room with their tiles |

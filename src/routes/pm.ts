@@ -168,7 +168,8 @@ export function levelForXp(xp: number): { level: number; lower: number; upper: n
 // owned_avatars, tags, the owned Mortys and the multiplayer bag (owned_items).
 export async function playerDetails(ctx: Ctx): Promise<Response> {
   const { user } = await requireSession(ctx);
-  const extra = await ctx.env.DB.prepare("SELECT mp_xp, mp_streak FROM users WHERE id = ?").bind(user.id).first<{ mp_xp: number; mp_streak: number }>();
+  const extra = await ctx.env.DB.prepare("SELECT mp_xp, mp_streak, mp_shiny_until FROM users WHERE id = ?").bind(user.id).first<{ mp_xp: number; mp_streak: number; mp_shiny_until: number }>();
+  const shinyUntil = extra?.mp_shiny_until ?? 0;
   const xp = extra?.mp_xp ?? 0;
   const lv = levelForXp(xp);
   const mortys = await ctx.env.DB.prepare("SELECT id, morty_id, level, xp, data, locked FROM owned_mortys WHERE user_id = ?")
@@ -197,6 +198,8 @@ export async function playerDetails(ctx: Ctx): Promise<Response> {
     owned_avatars: [{ player_avatar_id: user.avatar_id }],
     tags: [],
     owned_items: await ownedItems(ctx.env, user.id),
+    // MPShinyPotionData.SetupFromDict: one entry with the end time while a potion runs, none otherwise.
+    play_shiny_potion: shinyUntil > now() ? [{ end_usage_time: new Date(shinyUntil * 1000).toISOString() }] : [],
     // MPOpponentData.SetFromDict reads "owned_morties"; "morties" is kept for older clients.
     owned_morties: (mortys.results ?? []).map(ownedMortyDict),
     morties: (mortys.results ?? []).map(ownedMortyDict),
@@ -452,4 +455,29 @@ export async function useItem(ctx: Ctx): Promise<Response> {
     owned_items: [{ item_id: itemId, quantity: have.quantity - 1 }],
     attacks_to_learn: [],
   });
+}
+
+// How long a Shiny Potion lasts. The original's duration came from the live servers; this is the port's default.
+const SHINY_POTION_SECONDS = 30 * 60;
+
+// POST /pm/session/use-shiny-potion {session_id} -> PlayerUseShinyPotionResponse {quantity, shiny_potion_active,
+// end_usage_time, shiny_potion_item_id}. eUseShinyPotionError: NOT_ENOUGH_SHINY_POTIONS, ALREADY_ACTIVE_SHINY_POTION.
+export async function useShinyPotion(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const t = now();
+  const row = await ctx.env.DB.prepare("SELECT mp_shiny_until FROM users WHERE id = ?").bind(user.id).first<{ mp_shiny_until: number }>();
+  if ((row?.mp_shiny_until ?? 0) > t) return pmError("ALREADY_ACTIVE_SHINY_POTION");
+  const until = t + SHINY_POTION_SECONDS;
+  // Spend one potion (guarded so it can't go below 0), then start the timer (guarded against a parallel use,
+  // which gets its potion back).
+  const spent = await ctx.env.DB.prepare("UPDATE pm_items SET quantity = quantity - 1 WHERE user_id = ? AND item_id = 'ItemShinyPotion' AND quantity > 0")
+    .bind(user.id).run();
+  if (!spent.meta.changes) return pmError("NOT_ENOUGH_SHINY_POTIONS");
+  const started = await ctx.env.DB.prepare("UPDATE users SET mp_shiny_until = ? WHERE id = ? AND mp_shiny_until <= ?").bind(until, user.id, t).run();
+  if (!started.meta.changes) {
+    await ctx.env.DB.prepare("UPDATE pm_items SET quantity = quantity + 1 WHERE user_id = ? AND item_id = 'ItemShinyPotion'").bind(user.id).run();
+    return pmError("ALREADY_ACTIVE_SHINY_POTION");
+  }
+  const left = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = 'ItemShinyPotion'").bind(user.id).first<{ quantity: number }>();
+  return json({ quantity: left?.quantity ?? 0, shiny_potion_active: true, end_usage_time: new Date(until * 1000).toISOString(), shiny_potion_item_id: "ItemShinyPotion" });
 }
