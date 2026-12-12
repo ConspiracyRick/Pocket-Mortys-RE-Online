@@ -371,6 +371,7 @@ assert.equal((await post("/pm/session/friend/list", { session_id: sid })).friend
   ins.run("tm-c", uid2, "MortyDefault", JSON.stringify({ variant: 1 }));
   const cfg = await post("/pm/trading/config", { session_id: sid });
   assert.equal(cfg.max_trades, 3);
+  sqlite.prepare("UPDATE users SET coupons = 10 WHERE id = ?").run(uid);
   assert.equal((await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 0, is_free_trade: true })).error.code, "TRADE_REQUEST_MORTY_DOES_NOT_BELONG_TO_PLAYER");
   const tr = await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-a", requested_morty_id: "MortyDefault", request_variant: 0, is_free_trade: true });
   assert.equal(tr.trade.morty_trade_id, "tm-a"); assert.equal(tr.cooldown.trades, 1);
@@ -389,7 +390,10 @@ assert.equal((await post("/pm/session/friend/list", { session_id: sid })).friend
   const after = await post("/pm/trading/get-trades", { session_id: sid, player_id: uid });
   assert.equal(after.trade_requests.length, 0); assert.equal(after.competed_trades.length, 1);
   // cancel: the listed Morty is unlocked again
-  const tr2 = await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 1, is_free_trade: true });
+  // the free trade is cooling down; a premium one costs coupons
+  assert.equal((await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 1, is_free_trade: true })).error.code, "FAILED");
+  const tr2 = await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 1, is_free_trade: false });
+  assert.equal(tr2.coupons, 5);
   assert.ok(!(await post("/pm/trading/cancel-trade", { session_id: sid, trade_id: tr2.trade.trade_id })).error);
   assert.equal(sqlite.prepare("SELECT locked FROM owned_mortys WHERE id = 'tm-b'").get().locked, 0);
   assert.equal((await post("/pm/trading/cancel-trade-offer", { session_id: sid2, trade_offer_id: "nope" })).error.code, "TRADE_NO_SUCH_OFFER");

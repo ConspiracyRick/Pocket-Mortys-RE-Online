@@ -1461,10 +1461,12 @@ export async function friendRemove(ctx: Ctx): Promise<Response> {
 // ---------------------------------------------------------------------------------------------------------------
 // Trading (NetworkFriendAPI's /trading/* calls). The original sent offer-response / cancel-trade /
 // cancel-trade-offer without a session id (its trading service had its own auth); the port's client adds
-// session_id to every call. Limits are the port's: TRADE_MAX_FREE free trade requests per
-// TRADE_COOLDOWN_MINUTES window, a premium (coupon) request when they're used up.
+// session_id to every call. As in the Swap Shop's screen: TRADE_SLOTS listing slots, the first one free once per
+// TRADE_COOLDOWN_MINUTES (TradeCooldownData counts the free one used), the others cost TRADE_PREMIUM_COST coupons.
+// The numbers are the port's (the original's came from its servers).
 const TRADE_PREMIUM_COST = 5;
-const TRADE_MAX_FREE = 3;
+const TRADE_SLOTS = 3;
+const TRADE_FREE_PER_WINDOW = 1;
 const TRADE_COOLDOWN_MINUTES = 24 * 60;
 
 type TradeRow = { id: string; user_id: string; owned_morty_id: string; request_morty_id: string; request_variant: number; is_free_trade: number };
@@ -1507,13 +1509,13 @@ async function inAnyDeck(env: Env, userId: string, ownedId: string): Promise<boo
 // POST /pm/trading/config -> TradeConfig {premium_trade_cost, max_trades, trade_cooldown_minutes}.
 export async function tradingConfig(ctx: Ctx): Promise<Response> {
   await requireSession(ctx);
-  return json({ premium_trade_cost: TRADE_PREMIUM_COST, max_trades: TRADE_MAX_FREE, trade_cooldown_minutes: TRADE_COOLDOWN_MINUTES });
+  return json({ premium_trade_cost: TRADE_PREMIUM_COST, max_trades: TRADE_SLOTS, trade_cooldown_minutes: TRADE_COOLDOWN_MINUTES });
 }
 
 // POST /pm/trading/request-morty {session_id, player_id, owned_morty_id, requested_morty_id, request_variant,
 // is_free_trade} -> TradeRequestCreateResponse {trade, cooldown, coupons}. eSubmitTradeRequestError
 // TRADE_MORTY_LOCKED (locked, already listed or in a deck), TRADE_REQUEST_MORTY_DOES_NOT_BELONG_TO_PLAYER, FAILED
-// (unknown species, no free trade left, not enough coupons).
+// (unknown species, all slots taken, the free trade cooling down, not enough coupons).
 export async function tradingRequestMorty(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
   const ownedId = typeof b.owned_morty_id === "string" ? b.owned_morty_id : "";
@@ -1525,8 +1527,10 @@ export async function tradingRequestMorty(ctx: Ctx): Promise<Response> {
   if (!m) return pmError("TRADE_REQUEST_MORTY_DOES_NOT_BELONG_TO_PLAYER");
   if (m.locked || m.mp_locked || await inAnyDeck(ctx.env, user.id, ownedId)) return pmError("TRADE_MORTY_LOCKED");
   const cd = await tradeCooldown(ctx.env, user.id);
+  const open = await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM pm_trades WHERE user_id = ?").bind(user.id).first<{ n: number }>();
+  if ((open?.n ?? 0) >= TRADE_SLOTS) return pmError("FAILED");
   if (free) {
-    if (cd.trades >= TRADE_MAX_FREE) return pmError("FAILED");
+    if (cd.trades >= TRADE_FREE_PER_WINDOW) return pmError("FAILED");
   } else {
     const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?").bind(TRADE_PREMIUM_COST, user.id, TRADE_PREMIUM_COST).run();
     if (!paid.meta.changes) return pmError("FAILED");
