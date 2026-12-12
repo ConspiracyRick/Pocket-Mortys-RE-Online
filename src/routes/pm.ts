@@ -452,6 +452,13 @@ const MP_USE_ITEMS: Record<string, { effect: string; stat?: string; value: numbe
   ItemPurePlutonicRock: { effect: "RestorePP", value: 100 },
 };
 
+// Battle items used on the foe (mpdata ItemInfo use_battle without use_self): the Morty Chip's capture value is the
+// campaign's effect value (12). The Toxic Bundle (FDAItem) isn't usable yet.
+const MP_BATTLE_FOE_ITEMS: Record<string, { effect: string; value: number }> = {
+  ItemMortyChip: { effect: "Capture", value: 12 },
+  ItemMrMeeseek: { effect: "DamageHP", value: -1 },
+};
+
 // Applies one item to a Morty's data blob; returns false when it would do nothing (the campaign's
 // ItemDefs.CanApplyItemToMorty rules: no healing a fainted or full Morty, no reviving a live one, ...).
 // The server can only judge HP when the data carries hp and hp_stat, and PP when attacks carry pp and pp_stat.
@@ -1042,7 +1049,8 @@ async function persistBattleMortys(env: Env, userId: string, list: BMorty[]): Pr
 }
 
 // POST /pm/session/battle/move {session_id, battle_id, type (ATTACK|SWITCH|RUN|ITEM), owned_morty_id, move_id}:
-// resolves one turn and queues battle_turn_result. Faster Morty first; poison and paralysis apply; a fainted
+// (for ITEM, move_id is the item and owned_morty_id the player's Morty it's used on; Morty Chips catch wild Mortys:
+// outcome CAUGHT with the new Morty as the reward) resolves one turn and queues battle_turn_result. Faster Morty first; poison and paralysis apply; a fainted
 // player Morty asks for a switch (FORCE_SWITCH) while others can fight; WIN gives the active Morty and the player XP.
 export async function battleMove(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
@@ -1056,6 +1064,8 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   let me = st.player[st.pActive];
   const foe = st.enemy[st.eActive];
   let outcome = "CONTINUE";
+  let itemsLeft: { item_id: string; quantity: number } | null = null;
+  let caught: BMorty | null = null;
   if (type === "RUN") {
     acts.push({ type: "RUN", attacker_player_id: user.id, defender_player_id: enemyId, attacker_morty_datas: [bMortyDict(me)], defender_morty_datas: [bMortyDict(foe)] });
     outcome = "RUN";
@@ -1084,17 +1094,80 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
       }
       acts.push(doAttack(att, def, atk, aId, dId, rnd));
     }
+  } else if (type === "ITEM") {
+    const itemId = String(b.move_id ?? "");
+    const self = Object.prototype.hasOwnProperty.call(MP_USE_ITEMS, itemId) ? MP_USE_ITEMS[itemId] : undefined;
+    const foeItem = Object.prototype.hasOwnProperty.call(MP_BATTLE_FOE_ITEMS, itemId) ? MP_BATTLE_FOE_ITEMS[itemId] : undefined;
+    if (!self && !foeItem) return pmError("MOVE_ID_ITEM_INVALID");
+    const have = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?").bind(user.id, itemId).first<{ quantity: number }>();
+    if (!have) return pmError("NO_ITEM");
+    if (have.quantity < 1) return pmError("ZERO_QUANTITY");
+    let target = me;
+    let success = true;
+    let effectValue = 0;
+    if (self) {
+      // On one of the player's Mortys (the active one, or a benched one: revives, heals).
+      const idx = st.player.findIndex((m) => m.id === b.owned_morty_id);
+      if (idx < 0) return pmError("MOVE_ID_OWNED_MORTY_INVALID");
+      target = st.player[idx];
+      const before = target.hp;
+      const d: any = { hp: target.hp, hp_stat: target.max, is_poisoned: target.poisoned, is_paralysed: target.paralysed, owned_attacks: target.attacks.map((a) => ({ ...a })) };
+      if (!applyItem(d, self)) return pmError("ITEM_UNUSABLE");
+      target.hp = d.hp; target.poisoned = d.is_poisoned; target.paralysed = d.is_paralysed;
+      target.attacks = d.owned_attacks.map((a: any) => ({ attack_id: a.attack_id, pp: a.pp, pp_stat: a.pp_stat }));
+      effectValue = self.effect === "RestorePP" ? self.value : Math.max(0, target.hp - before);
+      // A revived Morty doesn't come in by itself; the active one stays.
+    } else if (foeItem!.effect === "Capture") {
+      if (bt.type !== "PvWM") return pmError("ONLY_AGAINST_WILD_MORTY");
+      target = foe;
+      // The campaign's roll (ItemDefs.ApplyCaptureItemToMorty): 0-254 against hpStat * 1020 / (effect value * hp).
+      success = Math.floor(rnd() * 255) <= Math.floor((foe.max * 1020) / (foeItem!.value * Math.max(1, foe.hp)));
+    } else {
+      // DamageHP (Mr. Meeseeks): takes the foe down to 1 HP (port rule; the item's value is -1 in the data).
+      if (foe.hp <= 1) return pmError("ITEM_UNUSABLE");
+      target = foe;
+      effectValue = foe.hp - 1;
+      foe.hp = 1;
+    }
+    await ctx.env.DB.prepare("UPDATE pm_items SET quantity = quantity - 1 WHERE user_id = ? AND item_id = ? AND quantity > 0").bind(user.id, itemId).run();
+    itemsLeft = { item_id: itemId, quantity: have.quantity - 1 };
+    const act: Record<string, unknown> = {
+      type: "ITEM", item_id: itemId, owned_morty_id: target.id, success, effect_value: effectValue,
+      attacker_player_id: user.id, defender_player_id: enemyId, attacker_morty_datas: [bMortyDict(target === foe ? me : target)], defender_morty_datas: [bMortyDict(foe)],
+    };
+    acts.push(act);
+    if (foeItem?.effect === "Capture" && success) {
+      outcome = "CAUGHT";
+      caught = foe;
+    } else if (foe.hp > 0 && me.hp > 0) {
+      // Using an item takes the turn; the foe attacks.
+      if (foe.paralysed && rnd() < 0.25) acts.push({ type: "PARALYSED", attack_id: "", attacker_player_id: enemyId, defender_player_id: user.id, attacker_morty_datas: [bMortyDict(foe)], defender_morty_datas: [bMortyDict(me)] });
+      else acts.push(doAttack(foe, me, pickEnemyAttack(foe, rnd), enemyId, user.id, rnd));
+    }
   } else {
     return pmError("TYPE");
   }
   // Poison at the end of the turn.
   for (const [m, aId, dId] of [[me, user.id, enemyId], [foe, enemyId, user.id]] as [BMorty, string, string][]) {
-    if (outcome === "RUN" || !m.poisoned || m.hp <= 0) continue;
+    if (outcome === "RUN" || outcome === "CAUGHT" || !m.poisoned || m.hp <= 0) continue;
     m.hp = Math.max(0, m.hp - Math.max(1, Math.floor(m.max / 8)));
     acts.push({ type: "POISONED", attacker_player_id: aId, defender_player_id: dId, attacker_morty_datas: [bMortyDict(m)], defender_morty_datas: [] });
   }
   const playerData: Record<string, unknown> = {};
-  if (outcome !== "RUN") {
+  if (itemsLeft) playerData.owned_items = [itemsLeft];
+  if (caught) {
+    // The caught Morty joins the player's collection (not the deck) with its battle HP and attacks.
+    const id = crypto.randomUUID();
+    const d = { ...bMortyDict(caught), evolution_points: 0 } as Record<string, unknown>;
+    delete d.owned_morty_id; delete d.morty_id; delete d.level; delete d.xp;
+    await ctx.env.DB.prepare("INSERT INTO owned_mortys (id, user_id, morty_id, level, xp, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .bind(id, user.id, caught.morty_id, caught.level, caught.level ** 3, JSON.stringify(d), now()).run();
+    const owned = ownedMortyDict({ id, morty_id: caught.morty_id, level: caught.level, xp: caught.level ** 3, data: JSON.stringify(d), locked: 0, mp_locked: 0 });
+    const reward = { type: "MORTY", morty_id: caught.morty_id, level: caught.level, variant: caught.variant, amount: 1, amount_received: 1, added_to_active_deck: false, owned_morty: owned };
+    (acts[acts.length - 1] as Record<string, unknown>).reward = reward;
+    playerData.rewards = [reward];
+  }
+  if (outcome !== "RUN" && outcome !== "CAUGHT") {
     if (foe.hp <= 0) {
       outcome = "WIN";
       const xp = Math.floor(((MP_MORTYS[foe.morty_id]?.[5] ?? 50) * foe.level) / 7);
@@ -1119,14 +1192,14 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     }
   }
   st.turn++;
-  st.over = outcome === "WIN" || outcome === "LOSE" || outcome === "RUN";
+  st.over = outcome === "WIN" || outcome === "LOSE" || outcome === "RUN" || outcome === "CAUGHT";
   await ctx.env.DB.prepare("UPDATE pm_battles SET state = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(st), now(), bt.id).run();
   await persistBattleMortys(ctx.env, user.id, st.player);
   if (st.over) {
     await ctx.env.DB.prepare("DELETE FROM pm_battles WHERE id = ?").bind(bt.id).run();
     // The room's wild Morty: beaten ones leave the world, otherwise it's free again.
     if (st.wildId && st.wildId.startsWith("wild-")) {
-      await (outcome === "WIN"
+      await (outcome === "WIN" || outcome === "CAUGHT"
         ? ctx.env.DB.prepare("DELETE FROM pm_wild_mortys WHERE id = ?").bind(st.wildId)
         : ctx.env.DB.prepare("UPDATE pm_wild_mortys SET state = 'IDLE', battle_user = NULL, state_at = ? WHERE id = ?").bind(now(), st.wildId)).run();
     }

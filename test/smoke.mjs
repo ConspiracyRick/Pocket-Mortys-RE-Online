@@ -296,6 +296,34 @@ for (let turn = 0; turn < 60 && ["CONTINUE", "FORCE_SWITCH"].includes(outcome); 
 assert.ok(["WIN", "LOSE"].includes(outcome), outcome);
 const after = (await post("/pm/session/room-users", { session_id: sid })).wild_morties.find((w) => w.wild_morty_id === wild.wild_morty_id);
 if (outcome === "WIN") assert.equal(after, undefined); else assert.equal(after.state, "WORLD");
+// items in battle: Mr. Meeseeks takes the wild Morty to 1 HP, then a Morty Chip can't miss
+const uid = sqlite.prepare("SELECT user_id FROM pm_sessions WHERE session_id = ?").get(sid).user_id;
+sqlite.prepare("UPDATE owned_mortys SET data = json_set(data, '$.hp', json_extract(data, '$.hp_stat')) WHERE user_id = ? AND json_extract(data, '$.hp_stat') IS NOT NULL").run(uid);
+sqlite.prepare("INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, 'ItemMrMeeseek', 1), (?, 'ItemMortyChip', 2) ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = excluded.quantity").run(uid, uid);
+const owned0 = sqlite.prepare("SELECT COUNT(*) AS n FROM owned_mortys WHERE user_id = ?").get(uid).n;
+const wild2 = (await post("/pm/session/room-users", { session_id: sid })).wild_morties.find((w) => w.state === "WORLD");
+assert.ok(!(await post("/pm/session/battle/wild_morty", { session_id: sid, wild_morty_id: wild2.wild_morty_id })).error);
+const bs2 = (await post("/pm/session/battle/events", { session_id: sid })).events.find((e) => e.event === "battle_start").data;
+const mv = (body) => post("/pm/session/battle/move", { session_id: sid, battle_id: bs2.battle_id, owned_morty_id: bs2.player.active_owned_morty, ...body });
+assert.equal((await mv({ type: "ITEM", move_id: "ItemSerum" })).error.code, "ITEM_UNUSABLE"); // full HP
+assert.equal((await mv({ type: "ITEM", move_id: "ItemPureSerum" })).error.code, "NO_ITEM");
+assert.equal((await mv({ type: "ITEM", move_id: "ItemShinyPotion" })).error.code, "MOVE_ID_ITEM_INVALID");
+assert.ok(!(await mv({ type: "ITEM", move_id: "ItemMrMeeseek" })).error);
+let tr2 = (await post("/pm/session/battle/events", { session_id: sid })).events.find((e) => e.event === "battle_turn_result").data;
+assert.equal(tr2.turn_datas[0].type, "ITEM");
+assert.equal(tr2.turn_datas[0].defender_morty_datas[0].hp, 1);
+assert.deepEqual(tr2.player_datas[uid].owned_items, [{ item_id: "ItemMrMeeseek", quantity: 0 }]);
+if (tr2.outcome === "CONTINUE") {
+  assert.ok(!(await mv({ type: "ITEM", move_id: "ItemMortyChip" })).error);
+  tr2 = (await post("/pm/session/battle/events", { session_id: sid })).events.find((e) => e.event === "battle_turn_result").data;
+  assert.equal(tr2.outcome, "CAUGHT");
+  assert.equal(tr2.turn_datas.length, 1);
+  assert.equal(tr2.turn_datas[0].success, true);
+  assert.equal(tr2.player_datas[uid].rewards[0].type, "MORTY");
+  assert.equal(tr2.player_datas[uid].rewards[0].morty_id, wild2.morty_id);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM owned_mortys WHERE user_id = ?").get(uid).n, owned0 + 1);
+  assert.equal((await post("/pm/session/room-users", { session_id: sid })).wild_morties.find((w) => w.wild_morty_id === wild2.wild_morty_id), undefined);
+}
 assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, link, heal, buy-item, use-item, shiny potion");
