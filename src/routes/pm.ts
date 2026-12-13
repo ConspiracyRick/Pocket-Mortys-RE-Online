@@ -13,6 +13,8 @@ import { MP_EVOLUTIONS } from "../mpEvolutions.js";
 import { MP_GACHA_ITEMS, MP_MORTYS_BY_DIVISION } from "../mpGacha.js";
 import { AttackEffect, MP_ATTACKS, MP_MORTYS } from "../mpBattleData.js";
 import { MP_AVATARS } from "../mpAvatars.js";
+import { currentEnergy } from "./arena.js";
+import { ARENA_REWARD_BRACKETS } from "../mpArena.js";
 
 const USERNAME = /^[A-Za-z0-9_\-]{3,20}$/;
 const PING_INTERVAL = 30;   // seconds between client pings
@@ -1456,7 +1458,8 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   if (st.over) {
     await ctx.env.DB.prepare("DELETE FROM pm_battles WHERE id = ?").bind(bt.id).run();
     // Trainer battles (other players and bot trainers) count for the PvP challenges.
-    if (bt.type === "PvP" || bt.type === "PvB") {
+    if (bt.type === "PvA") await arenaBattleOver(ctx.env, user.id, outcome);
+    if (bt.type === "PvP" || bt.type === "PvB" || bt.type === "PvA") {
       if (outcome !== "RUN") await challengeProgress(ctx.env, user.id, "BattleCompletePvP");
       if (outcome === "WIN") await challengeProgress(ctx.env, user.id, "BattleWinPvP");
     }
@@ -2248,4 +2251,231 @@ export async function avatarSetActive(ctx: Ctx): Promise<Response> {
   if (!(await ownedAvatars(ctx.env, user.id, user.avatar_id)).includes(id)) return pmError("PLAYER_AVATAR_NOT_OWNED");
   await ctx.env.DB.prepare("UPDATE users SET avatar_id = ? WHERE id = ?").bind(id, user.id).run();
   return json({});
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The arena (NetworkArenaAPI / MPArenaModeInfoState), original protocol under /pm/arena/*. The rules are the port's
+// own (the live server's balance config isn't in the game files): one event a week (Monday 00:00 UTC), ACTIVE until
+// the last hour (GRACE_NO_NEW_BATTLES), then rewards from mpdata ArenaRewardsInfo by final rank. A battle costs one
+// arena energy (users.arena_energy, regenerating like the web arena) or ARENA_PREMIUM_COST coupons, and is fought
+// against another player's last arena team near your trophy count, or a bot team when there's none. A win is
+// +ARENA_WIN trophies, a loss (or running) -ARENA_LOSE (not below 0).
+
+const ARENA_WEEK = 7 * 86400;
+const ARENA_GRACE = 3600;
+const ARENA_WIN = 25;
+const ARENA_LOSE = 10;
+const ARENA_PREMIUM_COST = 1;
+const ARENA_BOT_ID = "B0700000-0000-0000-0000-000000000001"; // MPArenaModeDefs.BOT_ID
+const ARENA_BOT_MORTYS = ["MortyDefault", "MortyMcPicklemorty", "MortyCopper", "MortyGolden", "MortyHammerhead", "MortyRaisedByWolves", "MortyCronenberg", "MortyEvil"];
+
+// Mondays 00:00 UTC (1970-01-05 was one).
+function arenaWeekStart(t: number): number {
+  const monday0 = 4 * 86400;
+  return t - ((t - monday0) % ARENA_WEEK);
+}
+
+function arenaEventId(weekStart: number): string {
+  return "ARENA_LIVE_EVENT_1_" + Math.floor(weekStart / 86400);
+}
+
+function arenaEventDict(env: Env, weekStart: number, t = now()): Record<string, unknown> {
+  const end = weekStart + ARENA_WEEK;
+  const phase = t >= end ? "ENDED" : t >= end - ARENA_GRACE ? "GRACE_NO_NEW_BATTLES" : "ACTIVE";
+  const nextChange = phase === "ACTIVE" ? end - ARENA_GRACE : end;
+  return {
+    event_id: arenaEventId(weekStart), current_phase: phase,
+    phase_time_remaining: Math.max(0, nextChange - t), reward_time_remaining: Math.max(0, end - t),
+    data_time: new Date(t * 1000).toISOString(),
+    starting_energy: setting(env, "ARENA_ENERGY_MAX"), max_regen_energy: setting(env, "ARENA_ENERGY_MAX"),
+    energy_refill_time_minutes: setting(env, "ARENA_ENERGY_REGEN_MINUTES"),
+    battle_energy_cost: 1, battle_premium_energy_cost: ARENA_PREMIUM_COST, maintenance: false,
+  };
+}
+
+function weekStartOf(eventId: string): number | null {
+  const m = /^ARENA_LIVE_EVENT_1_(\d+)$/.exec(eventId);
+  return m ? Number(m[1]) * 86400 : null;
+}
+
+function bracketsFor(rank: number | null) {
+  return ARENA_REWARD_BRACKETS.filter((r) => rank === null || (rank >= r.bracket_start && rank <= r.bracket_end));
+}
+
+async function arenaRank(env: Env, eventId: string, userId: string): Promise<number | null> {
+  const me = await env.DB.prepare("SELECT score, updated_at FROM pm_arena_scores WHERE event_id = ? AND user_id = ?").bind(eventId, userId).first<{ score: number; updated_at: number }>();
+  if (!me) return null;
+  const ahead = await env.DB.prepare("SELECT COUNT(*) AS n FROM pm_arena_scores WHERE event_id = ? AND (score > ? OR (score = ? AND updated_at < ?))")
+    .bind(eventId, me.score, me.score, me.updated_at).first<{ n: number }>();
+  return (ahead?.n ?? 0) + 1;
+}
+
+// POST /pm/arena/events/list {session_id} -> MPArenaListResponse {events}
+export async function arenaEventsList(ctx: Ctx): Promise<Response> {
+  await requireSession(ctx);
+  return json({ events: [arenaEventDict(ctx.env, arenaWeekStart(now()))] });
+}
+
+// POST /pm/arena/energy/fetch {session_id, event_id} -> ArenaEnergyResponse {energy_amount, energy_time (next point)}
+export async function arenaEnergy(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const e = currentEnergy(ctx.env, user);
+  return json({ energy_amount: e.energy, energy_time: new Date((now() + e.nextIn) * 1000).toISOString() });
+}
+
+// POST /pm/arena/scores/list {session_id, event_id, should_add_bots} -> ArenaLeaderboardResponse {id, results, ...}.
+// Not having fought in the event is ARENA_UNREGISTERED_PLAYER_ERROR.
+export async function arenaScores(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const eventId = String(b.event_id ?? "");
+  const rows = (await ctx.env.DB.prepare(
+    `SELECT s.user_id, s.score, s.team, u.username, u.avatar_id FROM pm_arena_scores s JOIN users u ON u.id = s.user_id
+     WHERE s.event_id = ? ORDER BY s.score DESC, s.updated_at ASC LIMIT 50`).bind(eventId).all<{ user_id: string; score: number; team: string; username: string; avatar_id: string }>()).results ?? [];
+  const myRank = await arenaRank(ctx.env, eventId, user.id);
+  if (myRank === null) return pmError("ARENA_UNREGISTERED_PLAYER_ERROR");
+  const entry = (r: { user_id: string; score: number; team: string; username: string; avatar_id: string }, rank: number) => ({
+    rank_id: rank, username: r.username, avatar: r.avatar_id, score: r.score, is_player: r.user_id === user.id,
+    team: (safeJson(r.team, []) as { morty_id: string; variant?: string }[]).map((m) => ({ id: m.morty_id, variant: m.variant ?? "Normal" })),
+    shard_id: 0, target: 0, reward_rank: rank,
+  });
+  const results = rows.map((r, i) => entry(r, i + 1));
+  if (myRank > rows.length) {
+    const me = await ctx.env.DB.prepare(
+      "SELECT s.user_id, s.score, s.team, u.username, u.avatar_id FROM pm_arena_scores s JOIN users u ON u.id = s.user_id WHERE s.event_id = ? AND s.user_id = ?")
+      .bind(eventId, user.id).first<{ user_id: string; score: number; team: string; username: string; avatar_id: string }>();
+    if (me) results.push(entry(me, myRank));
+  }
+  return json({ id: eventId, results, promotion_trophy_amount: 0, relegation_trophy_amount: 0 });
+}
+
+// POST /pm/arena/rewards/list {session_id, event_id} -> ArenaRewardsResponse {rewards: brackets}
+export async function arenaRewardsList(ctx: Ctx): Promise<Response> {
+  await requireSession(ctx);
+  return json({ rewards: bracketsFor(null) });
+}
+
+// Ended events the player has an unclaimed score in.
+async function arenaPending(env: Env, userId: string): Promise<{ eventId: string; rank: number; weekStart: number }[]> {
+  const cur = arenaWeekStart(now());
+  const rows = (await env.DB.prepare("SELECT event_id FROM pm_arena_scores WHERE user_id = ? AND claimed = 0").bind(userId).all<{ event_id: string }>()).results ?? [];
+  const out = [];
+  for (const r of rows) {
+    const ws = weekStartOf(r.event_id);
+    if (ws === null || ws >= cur) continue;
+    const rank = await arenaRank(env, r.event_id, userId);
+    if (rank !== null) out.push({ eventId: r.event_id, rank, weekStart: ws });
+  }
+  return out;
+}
+
+// POST /pm/arena/rewards/pending/list {session_id} -> ArenaPendingRewardsResponse {result: [{event_id, rank,
+// event_data, rewards}]}; nothing pending is NO_REWARDS_PENDING.
+export async function arenaPendingList(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const list = await arenaPending(ctx.env, user.id);
+  if (!list.length) return pmError("NO_REWARDS_PENDING");
+  return json({ result: list.map((p) => ({ event_id: p.eventId, rank: p.rank, event_data: arenaEventDict(ctx.env, p.weekStart), rewards: bracketsFor(p.rank) })) });
+}
+
+// POST /pm/arena/rewards/claim {session_id, event_id} -> ArenaPendingRewardsResponse {result: reward dicts (type, id,
+// amount)}: the bracket for the final rank goes to the player (coins, items up to the bag limit).
+export async function arenaClaim(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const eventId = String(b.event_id ?? "");
+  const p = (await arenaPending(ctx.env, user.id)).find((x) => x.eventId === eventId);
+  if (!p) {
+    const done = await ctx.env.DB.prepare("SELECT claimed FROM pm_arena_scores WHERE event_id = ? AND user_id = ?").bind(eventId, user.id).first<{ claimed: number }>();
+    return pmError(done?.claimed ? "ALREADY_CLAIMED" : "NO_REWARDS_PENDING");
+  }
+  const claimed = await ctx.env.DB.prepare("UPDATE pm_arena_scores SET claimed = 1 WHERE event_id = ? AND user_id = ? AND claimed = 0").bind(eventId, user.id).run();
+  if (!claimed.meta.changes) return pmError("ALREADY_CLAIMED");
+  const result: Record<string, unknown>[] = [];
+  for (const r of bracketsFor(p.rank)) {
+    if (r.base_type === "COIN") {
+      await ctx.env.DB.prepare("UPDATE users SET coins = coins + ? WHERE id = ?").bind(r.base_quantity, user.id).run();
+      result.push({ type: "COIN", id: "", amount: r.base_quantity, amount_received: r.base_quantity });
+    } else if (r.base_type === "ITEM" && r.base_parameters?.ids?.[0]) {
+      const item = r.base_parameters.ids[0];
+      const have = (await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?").bind(user.id, item).first<{ quantity: number }>())?.quantity ?? 0;
+      const got = Math.max(0, Math.min(r.base_quantity, MP_ITEM_LIMIT - have));
+      if (got > 0) await ctx.env.DB.prepare(
+        `INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, ?) ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = quantity + ?`).bind(user.id, item, got, got).run();
+      result.push({ type: "ITEM", id: item, item_id: item, amount: r.base_quantity, amount_received: got, quantity: have + got });
+    }
+  }
+  return json({ result });
+}
+
+// POST /pm/arena/battle/bot {session_id, event_id, use_energy, is_tutorial} -> ArenaMatchmakingResponse; then
+// battle_start (battle_type PvA, meta = MPArenaBattleMetaData). Ends in battleMove via arenaBattleOver.
+export async function arenaBattle(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const t = now();
+  const ws = arenaWeekStart(t);
+  const eventId = arenaEventId(ws);
+  if (String(b.event_id ?? eventId) !== eventId || arenaEventDict(ctx.env, ws, t).current_phase !== "ACTIVE") return pmError("ARENA_NOT_ACTIVE");
+  const mine = await playerBattleMortys(ctx.env, user.id);
+  if (!mine.some((m) => m.hp > 0)) return pmError("FAILED");
+  const useEnergy = b.use_energy !== false && b.use_energy !== "false";
+  const e = currentEnergy(ctx.env, user, t);
+  if (useEnergy) {
+    if (e.energy < 1) return pmError("NOT_ENOUGH_ENERGY");
+    await ctx.env.DB.prepare("UPDATE users SET arena_energy = ?, energy_updated = ? WHERE id = ?").bind(e.energy - 1, e.energy >= setting(ctx.env, "ARENA_ENERGY_MAX") ? t : e.updated, user.id).run();
+  } else {
+    const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?").bind(ARENA_PREMIUM_COST, user.id, ARENA_PREMIUM_COST).run();
+    if (!paid.meta.changes) return pmError("NOT_ENOUGH_COUPONS");
+  }
+  // This player's team for others to fight, and their entry in the event.
+  const team = mine.map((m) => ({ morty_id: m.morty_id, level: m.level, variant: m.variant === 1 ? "Shiny" : m.variant === 2 ? "Pulsing" : "Normal" }));
+  await ctx.env.DB.prepare(
+    `INSERT INTO pm_arena_scores (event_id, user_id, score, team, updated_at) VALUES (?, ?, 0, ?, ?)
+     ON CONFLICT (event_id, user_id) DO UPDATE SET team = excluded.team`).bind(eventId, user.id, JSON.stringify(team), t).run();
+  const my = await ctx.env.DB.prepare("SELECT score FROM pm_arena_scores WHERE event_id = ? AND user_id = ?").bind(eventId, user.id).first<{ score: number }>();
+  const score = my?.score ?? 0;
+  const opp = await ctx.env.DB.prepare(
+    `SELECT s.user_id, s.score, s.team, u.username, u.avatar_id, u.mp_xp FROM pm_arena_scores s JOIN users u ON u.id = s.user_id
+     WHERE s.event_id = ? AND s.user_id != ? AND s.team != '[]' ORDER BY ABS(s.score - ?) ASC, RANDOM() LIMIT 1`)
+    .bind(eventId, user.id, score).first<{ user_id: string; score: number; team: string; username: string; avatar_id: string; mp_xp: number }>();
+  const lv = Math.max(...mine.map((m) => m.level));
+  let enemy: BMorty[];
+  let opponent: Record<string, unknown>;
+  let defenderScore = 0;
+  if (opp) {
+    enemy = (safeJson(opp.team, []) as { morty_id: string; level: number; variant?: string }[]).filter((m) => MP_MORTYS[m.morty_id])
+      .map((m) => battleMorty("arenam-" + randomId(8), m.morty_id, m.level, 0, { variant: m.variant === "Shiny" ? 1 : m.variant === "Pulsing" ? 2 : 0 }, false));
+    opponent = { player_id: opp.user_id, username: opp.username, player_avatar_id: opp.avatar_id, level: levelForXp(opp.mp_xp ?? 0).level, type: "USER" };
+    defenderScore = opp.score;
+  } else {
+    const picks = [...ARENA_BOT_MORTYS].filter((id) => MP_MORTYS[id]).sort(() => Math.random() - 0.5).slice(0, Math.max(1, Math.min(5, mine.length)));
+    enemy = picks.map((id) => battleMorty("arenam-" + randomId(8), id, Math.max(1, lv - 1 + Math.floor(Math.random() * 3)), 0, {}, false));
+    opponent = { player_id: ARENA_BOT_ID, username: "Arena Bot", player_avatar_id: "AvatarRickDefault", level: levelForXp(0).level, type: "BOT" };
+  }
+  if (!enemy.length) enemy = [battleMorty("arenam-" + randomId(8), "MortyDefault", lv, 0, {}, false)];
+  const st: BState = { player: mine, pActive: Math.max(0, mine.findIndex((m) => m.hp > 0)), enemy, eActive: 0, turn: 0, wildId: "arena:" + String(opponent.player_id), over: false };
+  const id = randomId(16);
+  await ctx.env.DB.prepare("INSERT INTO pm_battles (id, user_id, type, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(id, user.id, "PvA", JSON.stringify(st), t, t).run();
+  const rank = (await arenaRank(ctx.env, eventId, user.id)) ?? 0;
+  const energyLeft = useEnergy ? e.energy - 1 : e.energy;
+  const meta = {
+    event_id: eventId, shard_id: 0, target_trophy_count: 0, attacker_score: score, defender_score: defenderScore, used_energy: useEnergy,
+    energy: energyLeft, attacker_win_delta: ARENA_WIN, attacker_lose_delta: ARENA_LOSE, defender_win_delta: 0, defender_lose_delta: 0,
+    elo_lose_if_run: ARENA_LOSE, attacker_rank: rank, found_opponent: !!opp,
+  };
+  await queueEvent(ctx.env, user.id, "battle_start", {
+    battle_id: id, battle_type: "PvA",
+    player: { player_id: user.id, owned_morties: mine.map(bMortyDict), active_owned_morty: mine[st.pActive].id, move_log: {} },
+    opponent: { ...opponent, owned_morties: enemy.map(bMortyDict), active_owned_morty: enemy[0].id },
+    meta,
+  });
+  return json({ event_id: eventId, shard_id: 0, target_trophy_count: 0, attacker_score: score, defender_score: defenderScore,
+    found_opponent: !!opp, used_energy: useEnergy, energy: energyLeft, attacker_rank: rank });
+}
+
+// A finished PvA battle: trophies for the current event (a win +ARENA_WIN, a loss or running -ARENA_LOSE).
+export async function arenaBattleOver(env: Env, userId: string, outcome: string): Promise<void> {
+  const eventId = arenaEventId(arenaWeekStart(now()));
+  const delta = outcome === "WIN" ? ARENA_WIN : -ARENA_LOSE;
+  await env.DB.prepare("UPDATE pm_arena_scores SET score = MAX(0, score + ?), updated_at = ? WHERE event_id = ? AND user_id = ?")
+    .bind(delta, now(), eventId, userId).run();
 }

@@ -599,6 +599,43 @@ assert.equal((await post("/pm/session/player-details", { session_id: sid })).own
     assert.equal(pd.player_avatar_id, before.player_avatar_id);
   }
 }
+// arena: the week's event, energy, a battle (PvA with arena meta) that moves trophies, the leaderboard, rewards
+{
+  const ev = async (sess) => (await post("/pm/session/battle/events", { session_id: sess })).events;
+  await ev(sid);
+  const deck1 = sqlite.prepare("SELECT morty_ids FROM decks WHERE user_id = ? AND is_active = 1").get(cuid).morty_ids;
+  sqlite.prepare("INSERT INTO owned_mortys (id, user_id, morty_id, level, xp, data, created_at) VALUES ('ar-m1', ?, 'MortyDefault', 20, 8000, '{}', 0)").run(cuid);
+  sqlite.prepare("UPDATE decks SET morty_ids = '[\"ar-m1\"]' WHERE user_id = ? AND is_active = 1").run(cuid);
+  const evs = Object.values((await post("/pm/arena/events/list", { session_id: sid })).events);
+  assert.equal(evs.length, 1); const ae = evs[0];
+  assert.ok(/^ARENA_LIVE_EVENT_1_\d+$/.test(ae.event_id)); assert.ok(["ACTIVE", "GRACE_NO_NEW_BATTLES"].includes(ae.current_phase));
+  assert.equal(typeof (await post("/pm/arena/energy/fetch", { session_id: sid, event_id: ae.event_id })).energy_amount, "number");
+  assert.equal((await post("/pm/arena/scores/list", { session_id: sid, event_id: ae.event_id })).error.code, "ARENA_UNREGISTERED_PLAYER_ERROR");
+  assert.ok(Object.values((await post("/pm/arena/rewards/list", { session_id: sid, event_id: ae.event_id })).rewards).length > 10);
+  if (ae.current_phase === "ACTIVE") {
+    sqlite.prepare("UPDATE users SET arena_energy = 5 WHERE id = ?").run(cuid);
+    const mm = await post("/pm/arena/battle/bot", { session_id: sid, event_id: ae.event_id, use_energy: true, is_tutorial: false });
+    assert.ok(!mm.error, JSON.stringify(mm)); assert.equal(mm.energy, 4); assert.equal(mm.found_opponent, false);
+    const bs = (await ev(sid)).find((e) => e.event === "battle_start").data;
+    assert.equal(bs.battle_type, "PvA"); assert.equal(bs.meta.event_id, ae.event_id); assert.equal(bs.meta.attacker_win_delta, 25);
+    assert.ok(!(await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error);
+    assert.equal((await ev(sid)).find((e) => e.event === "battle_turn_result").data.outcome, "RUN");
+    const lb = await post("/pm/arena/scores/list", { session_id: sid, event_id: ae.event_id });
+    const meE = Object.values(lb.results).find((r) => r.is_player);
+    assert.equal(meE.score, 0); assert.equal(meE.rank_id, 1); assert.equal(Object.values(meE.team)[0].id, "MortyDefault");
+  }
+  // a finished week's score is claimable once
+  sqlite.prepare("INSERT INTO pm_arena_scores (event_id, user_id, score, team, updated_at) VALUES ('ARENA_LIVE_EVENT_1_7', ?, 100, '[]', 0)").run(cuid);
+  const pend = Object.values((await post("/pm/arena/rewards/pending/list", { session_id: sid })).result);
+  assert.equal(pend[0].event_id, "ARENA_LIVE_EVENT_1_7"); assert.equal(pend[0].rank, 1);
+  const before = sqlite.prepare("SELECT coins FROM users WHERE id = ?").get(cuid).coins;
+  const cl = Object.values((await post("/pm/arena/rewards/claim", { session_id: sid, event_id: "ARENA_LIVE_EVENT_1_7" })).result);
+  assert.ok(cl.some((r) => r.type === "COIN" && r.amount === 12500));
+  assert.equal(sqlite.prepare("SELECT coins FROM users WHERE id = ?").get(cuid).coins, before + 12500);
+  assert.equal((await post("/pm/arena/rewards/claim", { session_id: sid, event_id: "ARENA_LIVE_EVENT_1_7" })).error.code, "ALREADY_CLAIMED");
+  sqlite.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND is_active = 1").run(deck1, cuid);
+  sqlite.prepare("DELETE FROM owned_mortys WHERE id = 'ar-m1'").run();
+}
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, friends, trading, link, heal, buy-item, use-item, shiny potion");
 
 assert.equal((await get("/nope")).status, 404);
