@@ -211,6 +211,20 @@ assert.equal((await post("/pm/session/use-shiny-potion", { session_id: sid })).e
 const pd2 = await post("/pm/session/player-details", { session_id: sid });
 assert.equal(pd2.owned_morties[0].hp, 40); assert.equal(pd2.streak, 0);
 assert.deepEqual(pd2.owned_items, [{ item_id: "ItemSerum", quantity: 2 }]); assert.equal(pd2.play_shiny_potion.length, 1);
+// Crafting: Battery + Fleeb -> Serum (ingredients go, the Serum count goes up; the bag limit stops it at 10).
+const cuid = sqlite.prepare("SELECT user_id FROM pm_sessions WHERE session_id = ?").get(sid).user_id;
+assert.equal((await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeSerum" })).error.code, "RECIPE_ITEM_NOT_OWNED");
+assert.equal((await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeNope" })).error.code, "RECIPE_ID_INVALID");
+sqlite.prepare("INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, 'ItemBattery', 2), (?, 'ItemFleeb', 1)").run(cuid, cuid);
+const cr = await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeSerum" });
+assert.deepEqual(cr.result, { item_id: "ItemSerum", quantity: 3 });
+assert.deepEqual(cr.owned_items.sort((a, b) => a.item_id.localeCompare(b.item_id)), [{ item_id: "ItemBattery", quantity: 1 }, { item_id: "ItemFleeb", quantity: 0 }]);
+assert.equal((await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeSerum" })).error.code, "RECIPE_ITEM_NOT_OWNED");
+sqlite.prepare("UPDATE pm_items SET quantity = 10 WHERE user_id = ? AND item_id = 'ItemSerum'").run(cuid);
+sqlite.prepare("UPDATE pm_items SET quantity = 1 WHERE user_id = ? AND item_id = 'ItemFleeb'").run(cuid);
+assert.equal((await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeSerum" })).error.code, "RECIPE_ITEM_RESULT_LIMIT");
+sqlite.prepare("UPDATE pm_items SET quantity = 2 WHERE user_id = ? AND item_id = 'ItemSerum'").run(cuid);
+sqlite.prepare("DELETE FROM pm_items WHERE user_id = ? AND item_id IN ('ItemBattery', 'ItemFleeb')").run(cuid);
 assert.equal((await post("/pm/session/use-item", { session_id: sid, owned_morty_id: hu.ids[0], item_id: "ItemSerum" })).error.code, "FAILED"); // full HP
 assert.equal((await post("/pm/session/use-item", { session_id: sid, owned_morty_id: hu.ids[0], item_id: "ItemPoisonCure" })).error.code, "FAILED"); // none owned
 const hu2 = await post("/session/owned_morties/upload", { mortys: [{ mortyId: "MortyDefault", level: 5, data: { hp: 5, hp_stat: 40 } }] }, tk.token);

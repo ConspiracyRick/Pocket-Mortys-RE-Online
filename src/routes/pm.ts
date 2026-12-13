@@ -519,6 +519,71 @@ export async function buyItem(ctx: Ctx): Promise<Response> {
   return json({ coins: after?.coins ?? 0, coupons: after?.coupons ?? 0, result: { item_id: itemId, quantity: row?.quantity ?? quantity } });
 }
 
+// The multiplayer crafting table, from the v2.41.0 mpdata RecipeInfo: each recipe's ingredients (one of each slot)
+// and the item it makes.
+const MP_RECIPES: Record<string, { items: string[]; result: string }> = {
+  RecipeMortyChip: { items: ["ItemSuperchargedBattery", "ItemCircuitBoard", "ItemTinCan"], result: "ItemMortyChip" },
+  RecipeSerum: { items: ["ItemBattery", "ItemFleeb"], result: "ItemSerum" },
+  RecipeGreatSerum: { items: ["ItemBattery", "ItemPureFleeb"], result: "ItemGreatSerum" },
+  RecipeSensationalSerum: { items: ["ItemSuperchargedBattery", "ItemSerum"], result: "ItemSensationalSerum" },
+  RecipePureSerum: { items: ["ItemSuperchargedBattery", "ItemGreatSerum"], result: "ItemPureSerum" },
+  RecipeHalzinger: { items: ["ItemBattery", "ItemFleeb", "ItemBacteriaCell"], result: "ItemHalzinger" },
+  RecipePureHalzinger: { items: ["ItemBattery", "ItemPureFleeb", "ItemMutantBacteriaCell"], result: "ItemPureHalzinger" },
+  RecipePoisonCure: { items: ["ItemTinCan", "ItemBacteriaCell", "ItemDarkEnergyBall"], result: "ItemPoisonCure" },
+  RecipeParalysisCure: { items: ["ItemTinCan", "ItemTurbulentJuiceTube", "ItemDarkEnergyBall"], result: "ItemParalysisCure" },
+  RecipeFullRecover: { items: ["ItemPureFleeb", "ItemMutantBacteriaCell", "ItemSuperchargedBattery"], result: "ItemFullRecover" },
+  RecipePlutonicRock: { items: ["ItemBattery", "ItemBacteriaCell"], result: "ItemPlutonicRock" },
+  RecipePurePlutonicRock: { items: ["ItemBattery", "ItemMutantBacteriaCell"], result: "ItemPurePlutonicRock" },
+  RecipeMegaSeedLevelUp: { items: ["ItemMegaSeedAttack", "ItemMegaSeedDefence", "ItemMegaSeedSpeed"], result: "ItemMegaSeedLevelUp" },
+  RecipeBattery: { items: ["ItemTinCan", "ItemCable", "ItemFleeb"], result: "ItemBattery" },
+  RecipeSuperchargedBattery: { items: ["ItemBattery", "ItemTurbulentJuiceTube"], result: "ItemSuperchargedBattery" },
+  RecipePureSqueezedFleeb: { items: ["ItemFleeb", "ItemTurbulentJuiceTube"], result: "ItemPureFleeb" },
+  RecipeMutantBacteriaCell: { items: ["ItemBacteriaCell", "ItemTurbulentJuiceTube"], result: "ItemMutantBacteriaCell" },
+  RecipeDarkEnergyBall: { items: ["ItemFleeb", "ItemBacteriaCell"], result: "ItemDarkEnergyBall" },
+  RecipeBreakfastMedley: { items: ["ItemChickenBiscuit", "ItemIcedCoffee", "ItemBreakfastBurger"], result: "ItemBreakfastMedley" },
+  RecipeSpicyBBQPizza: { items: ["ItemPizzaSlice", "ItemBBQSauce", "ItemJalapeno"], result: "ItemSpicyBBQPizza" },
+  RecipeToxicBundle: { items: ["ItemBenzene", "ItemAcetaldehyde", "ItemFormaldehyde"], result: "ItemToxicBundle" },
+  RecipeVapeIncineratingRocket: { items: ["ItemBigTube", "ItemTrafficCone", "ItemRocketFuel"], result: "ItemVapeIncineratingRocket" },
+};
+
+// POST /pm/session/recipe/use {session_id, recipe_id} -> PlayerCraftRecipeResponse {owned_items: [each ingredient's
+// new count], result: {item_id, quantity}}. Errors from eCraftRecipeError: RECIPE_ID_INVALID, RECIPE_ITEM_NOT_OWNED,
+// RECIPE_ITEM_RESULT_LIMIT (the made item is already at the bag limit).
+export async function useRecipe(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const recipeId = typeof b.recipe_id === "string" ? b.recipe_id : "";
+  const recipe = Object.prototype.hasOwnProperty.call(MP_RECIPES, recipeId) ? MP_RECIPES[recipeId] : undefined;
+  if (!recipe) return pmError("RECIPE_ID_INVALID");
+  const need = new Map<string, number>();
+  for (const it of recipe.items) need.set(it, (need.get(it) ?? 0) + 1);
+  const ids = [...new Set([...need.keys(), recipe.result])];
+  const rows = (await ctx.env.DB.prepare(`SELECT item_id, quantity FROM pm_items WHERE user_id = ? AND item_id IN (${ids.map(() => "?").join(",")})`)
+    .bind(user.id, ...ids).all<{ item_id: string; quantity: number }>()).results ?? [];
+  const have = new Map(rows.map((r) => [r.item_id, r.quantity]));
+  for (const [it, n] of need) if ((have.get(it) ?? 0) < n) return pmError("RECIPE_ITEM_NOT_OWNED");
+  if ((have.get(recipe.result) ?? 0) >= MP_ITEM_LIMIT) return pmError("RECIPE_ITEM_RESULT_LIMIT");
+  // Each take re-checks the count, so two crafts at once can't use the same items twice.
+  const takes = await ctx.env.DB.batch([...need].map(([it, n]) =>
+    ctx.env.DB.prepare("UPDATE pm_items SET quantity = quantity - ? WHERE user_id = ? AND item_id = ? AND quantity >= ?").bind(n, user.id, it, n)));
+  if (takes.some((t) => !t.meta.changes)) {
+    // Give back what was taken before the shortfall.
+    await ctx.env.DB.batch([...need].filter((_, i) => takes[i].meta.changes).map(([it, n]) =>
+      ctx.env.DB.prepare("UPDATE pm_items SET quantity = quantity + ? WHERE user_id = ? AND item_id = ?").bind(n, user.id, it)));
+    return pmError("RECIPE_ITEM_NOT_OWNED");
+  }
+  await ctx.env.DB.prepare(
+    `INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, 1)
+     ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = quantity + 1`
+  ).bind(user.id, recipe.result).run();
+  const after = (await ctx.env.DB.prepare(`SELECT item_id, quantity FROM pm_items WHERE user_id = ? AND item_id IN (${ids.map(() => "?").join(",")})`)
+    .bind(user.id, ...ids).all<{ item_id: string; quantity: number }>()).results ?? [];
+  const count = new Map(after.map((r) => [r.item_id, r.quantity]));
+  return json({
+    owned_items: [...need.keys()].filter((it) => it !== recipe.result).map((it) => ({ item_id: it, quantity: count.get(it) ?? 0 })),
+    result: { item_id: recipe.result, quantity: count.get(recipe.result) ?? 1 },
+  });
+}
+
 // Items usable on an owned Morty outside battle (mpdata ItemInfo use_world + use_self). effect_type and effect_stat
 // come from mpdata; the amounts from the v2.41.0 spdata ItemInfo, as the campaign uses them (RestoreHP: HP,
 // 0 = full; Revive and RestorePP: percent of the maximum).
