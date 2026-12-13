@@ -286,7 +286,7 @@ sqlite.prepare("DELETE FROM pm_events WHERE user_id = ? AND event = 'challenge_c
   const park = new Set(MP_DIMENSIONS["6"].pools.flat());
   for (let i = 0; i < 200; i++) assert.ok(park.has(pickWildMorty("6")), "Anatomy Park spawns only its own Mortys");
   assert.equal(pickWildMorty("6", () => 0), "MortyFaceHoleMorty", "lowest roll is a common");
-  assert.equal(pickWildMorty("6", () => 0.999), "MortySquid", "highest roll is an exotic");
+  assert.ok(MP_DIMENSIONS["6"].pools[3].includes(pickWildMorty("6", () => 0.999)), "highest roll is an exotic");
   assert.equal(pickWildMorty("99"), null);
 }
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).challenge_reward, true);

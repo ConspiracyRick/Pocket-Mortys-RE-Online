@@ -75,3 +75,9 @@ A fan PC/PS Vita recompile of an older Pocket Mortys (Unity 2018.2, build 1.0.24
 - /session/battle-custom-battle is an empty stub there: no Anatomy Park FTUE battle teams.
 - .github/sp/gacha-info: the campaign gacha's configuration (drop rates 80/12/6/2 for divisions 1-4, promo chance
   0.06, the three pulls' contents). Used by the client's built-in default (GachaData), with the port's own costs.
+
+## Anatomy Park video (BUCHONA, Spanish, 37 min, 288p copy), checked 2026-12-14
+A level-50 player exploring Anatomy Park after the dimension quest (no quest scenes, so no FTUE battle teams).
+89 wild encounters read from the battle screen (name + rarity label): the dimension's own Mortys plus Flannel,
+Fear Hole (common), Snot, Cocoon, Mushroom Pizza, Plumbus Worker (rare), Jetpack (epic) and exotics from every
+other dimension. Added to MP_DIMENSIONS["6"]. Wild Mortys there were level ~72-74.
