@@ -1575,9 +1575,10 @@ export async function friendRemove(ctx: Ctx): Promise<Response> {
 // ---------------------------------------------------------------------------------------------------------------
 // Trading (NetworkFriendAPI's /trading/* calls). The original sent offer-response / cancel-trade /
 // cancel-trade-offer without a session id (its trading service had its own auth); the port's client adds
-// session_id to every call. As in the Swap Shop's screen: TRADE_SLOTS listing slots, the first one free once per
-// TRADE_COOLDOWN_MINUTES (TradeCooldownData counts the free one used), the others cost TRADE_PREMIUM_COST coupons.
-// The numbers are the port's (the original's came from its servers).
+// session_id to every call. As the v2.41.0 Swap Shop tutorial says: one free trade "until a trade is completed or
+// canceled, then you'll have to wait 24 hours" (the cooldown starts when the free trade closes; TradeCooldownData
+// counts it used), and paid trades "with a limit of two listed trades" (TRADE_SLOTS = the free one + two). The paid
+// price TRADE_PREMIUM_COST is the port's guess (the original's came from its servers).
 const TRADE_PREMIUM_COST = 5;
 const TRADE_SLOTS = 3;
 const TRADE_FREE_PER_WINDOW = 1;
@@ -1645,6 +1646,8 @@ export async function tradingRequestMorty(ctx: Ctx): Promise<Response> {
   if ((open?.n ?? 0) >= TRADE_SLOTS) return pmError("FAILED");
   if (free) {
     if (cd.trades >= TRADE_FREE_PER_WINDOW) return pmError("FAILED");
+    const openFree = await ctx.env.DB.prepare("SELECT COUNT(*) AS n FROM pm_trades WHERE user_id = ? AND is_free_trade = 1").bind(user.id).first<{ n: number }>();
+    if ((openFree?.n ?? 0) > 0) return pmError("FAILED");
   } else {
     const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?").bind(TRADE_PREMIUM_COST, user.id, TRADE_PREMIUM_COST).run();
     if (!paid.meta.changes) return pmError("FAILED");
@@ -1657,8 +1660,6 @@ export async function tradingRequestMorty(ctx: Ctx): Promise<Response> {
   }
   const stmts = [ctx.env.DB.prepare("INSERT INTO pm_trades (id, user_id, owned_morty_id, request_morty_id, request_variant, is_free_trade, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
     .bind(id, user.id, ownedId, wanted, variant, free ? 1 : 0, now())];
-  if (free) stmts.push(ctx.env.DB.prepare(`INSERT INTO pm_trade_cooldowns (user_id, trades, window_start) VALUES (?, 1, ?)
-    ON CONFLICT (user_id) DO UPDATE SET trades = ?, window_start = ?`).bind(user.id, cd.windowStart, cd.trades + 1, cd.windowStart));
   await ctx.env.DB.batch(stmts);
   for (const f of await friendIds(ctx.env, user.id)) await queueEvent(ctx.env, f, "trade_request_submit", { trade_id: id, player_id: user.id });
   const after = await tradeCooldown(ctx.env, user.id);
@@ -1736,6 +1737,9 @@ async function closeTrade(env: Env, t: TradeRow, keepOfferId: string | null): Pr
   stmts.push(env.DB.prepare("UPDATE owned_mortys SET locked = 0 WHERE id = ? AND user_id = ?").bind(t.owned_morty_id, t.user_id));
   stmts.push(env.DB.prepare("DELETE FROM pm_trades WHERE id = ?").bind(t.id));
   stmts.push(env.DB.prepare("DELETE FROM pm_trade_offers WHERE trade_id = ?").bind(t.id));
+  // A free trade that's completed or cancelled starts its 24-hour cooldown.
+  if (t.is_free_trade) stmts.push(env.DB.prepare(`INSERT INTO pm_trade_cooldowns (user_id, trades, window_start) VALUES (?, ?, ?)
+    ON CONFLICT (user_id) DO UPDATE SET trades = excluded.trades, window_start = excluded.window_start`).bind(t.user_id, TRADE_FREE_PER_WINDOW, now()));
   await env.DB.batch(stmts);
   for (const o of offers) if (o.id !== keepOfferId) await queueEvent(env, o.user_id, "trade_offer_rejected", { trade_id: t.id, trade_offer_id: o.id });
 }

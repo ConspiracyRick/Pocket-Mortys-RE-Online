@@ -396,7 +396,7 @@ assert.equal((await post("/pm/session/friend/list", { session_id: sid })).friend
   sqlite.prepare("UPDATE users SET coupons = 10 WHERE id = ?").run(uid);
   assert.equal((await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 0, is_free_trade: true })).error.code, "TRADE_REQUEST_MORTY_DOES_NOT_BELONG_TO_PLAYER");
   const tr = await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-a", requested_morty_id: "MortyDefault", request_variant: 0, is_free_trade: true });
-  assert.equal(tr.trade.morty_trade_id, "tm-a"); assert.equal(tr.cooldown.trades, 1);
+  assert.equal(tr.trade.morty_trade_id, "tm-a"); assert.equal(tr.cooldown.trades, 0); // the cooldown starts when it closes
   assert.equal((await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-a", requested_morty_id: "MortyDefault", request_variant: 0, is_free_trade: true })).error.code, "TRADE_MORTY_LOCKED");
   const td2 = await post("/pm/trading/get-trades", { session_id: sid2, player_id: uid2 });
   assert.equal(td2.trade_requests.length, 1); assert.ok(td2.trade_mortys.some((m) => m.net_id === "tm-a"));
@@ -411,8 +411,9 @@ assert.equal((await post("/pm/session/friend/list", { session_id: sid })).friend
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM owned_mortys WHERE locked = 1 AND id IN ('tm-a','tm-b')").get().n, 0);
   const after = await post("/pm/trading/get-trades", { session_id: sid, player_id: uid });
   assert.equal(after.trade_requests.length, 0); assert.equal(after.competed_trades.length, 1);
+  assert.equal(after.player_cooldown_data.trades, 1); assert.ok(Date.parse(after.player_cooldown_data.expiry) > Date.now() + 23 * 3600e3); // 24 h from the close
   // cancel: the listed Morty is unlocked again
-  // the free trade is cooling down; a premium one costs coupons
+  // the free trade closed, so it's cooling down; a premium one costs coupons
   assert.equal((await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 1, is_free_trade: true })).error.code, "FAILED");
   const tr2 = await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 1, is_free_trade: false });
   assert.equal(tr2.coupons, 5);
