@@ -491,14 +491,19 @@ async function ownedItems(env: Env, userId: string): Promise<{ item_id: string; 
 
 // POST /pm/session/owned_morties/learn_attacks {session_id, owned_morties: [{owned_morty_id, attack_ids}],
 // morty_labs} -> PlayerEditAttacksResponse {coupons, owned_morties}. Sets each Morty's attacks (by slot, 1-4 different
-// ones it has reached the level for); attacks it already knew keep their PP, new ones start full. The Morty Lab is
-// free in v2.41.0 (no coupon cost). Errors from eEditAttacksError: OWNED_MORTIES_INVALID, MORTY_LABS_INVALID.
+// ones it has reached the level for); attacks it already knew keep their PP, new ones start full. Saving in the Morty
+// Lab (morty_labs) costs one Club Rick Credit (coupon), as the v2.41.0 text MP_MORTY_LAB_SAVE_CHANGES says; without
+// one it's refused. Errors from eEditAttacksError: OWNED_MORTIES_INVALID, MORTY_LABS_INVALID.
+const MORTY_LAB_COST = 1; // one Club Rick Credit per save (MP_MORTY_LAB_SAVE_CHANGES / _BUY)
+
 export async function learnAttacks(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
   const list: any[] = Array.isArray(b.owned_morties) ? b.owned_morties : [];
   if (!list.length || list.length > 6) return pmError("OWNED_MORTIES_INVALID");
   const out: Record<string, unknown>[] = [];
   const stmts: ReturnType<Env["DB"]["prepare"]>[] = [];
+  const labs = !!b.morty_labs;
+  if (labs && user.coupons < MORTY_LAB_COST) return pmError("MORTY_LABS_INVALID");
   for (const e of list) {
     const id = e && typeof e.owned_morty_id === "string" ? e.owned_morty_id : "";
     const ids: unknown[] = e && Array.isArray(e.attack_ids) ? e.attack_ids : [];
@@ -518,6 +523,13 @@ export async function learnAttacks(ctx: Ctx): Promise<Response> {
     m.data = JSON.stringify(d);
     stmts.push(ctx.env.DB.prepare("UPDATE owned_mortys SET data = ? WHERE id = ? AND user_id = ?").bind(m.data, m.id, user.id));
     out.push(ownedMortyDict(m));
+  }
+  if (labs) {
+    // The payment re-checks the balance, so two saves at once can't overspend.
+    const [paid] = await ctx.env.DB.batch([
+      ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?").bind(MORTY_LAB_COST, user.id, MORTY_LAB_COST),
+    ]);
+    if (!paid.meta.changes) return pmError("MORTY_LABS_INVALID");
   }
   await ctx.env.DB.batch(stmts);
   const c = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
