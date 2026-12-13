@@ -480,6 +480,70 @@ const botAfter = (await post("/pm/session/room-users", { session_id: sid })).bot
 if (out3 === "WIN") assert.equal(botAfter, undefined); else assert.equal(botAfter.state, "WORLD");
 assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: bs.battle_id, type: "RUN" })).error.code, "BATTLE_ID_INVALID");
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).owned_morties.some((m) => m.owned_morty_id === hu2.ids[0]), false);
+// player vs player: invite, decline, revoke, accept -> battle_start for both, simultaneous moves, forfeit
+{
+  const ev = async (sess) => (await post("/pm/session/battle/events", { session_id: sess })).events;
+  await ev(sid); await ev(sid2);
+  sqlite.prepare("INSERT INTO owned_mortys (id, user_id, morty_id, level, xp, data, created_at) VALUES ('pvp-m2', ?, 'MortyDefault', 5, 125, '{}', 0)").run(uid2);
+  sqlite.prepare("UPDATE decks SET morty_ids = '[\"pvp-m2\"]' WHERE user_id = ? AND is_active = 1").run(uid2);
+  const deck1 = sqlite.prepare("SELECT morty_ids FROM decks WHERE user_id = ? AND is_active = 1").get(cuid).morty_ids;
+  sqlite.prepare("INSERT INTO owned_mortys (id, user_id, morty_id, level, xp, data, created_at) VALUES ('pvp-m1', ?, 'MortyDefault', 5, 125, '{}', 0)").run(cuid);
+  sqlite.prepare("UPDATE decks SET morty_ids = '[\"pvp-m1\"]' WHERE user_id = ? AND is_active = 1").run(cuid);
+  sqlite.prepare("UPDATE pm_sessions SET last_ping = ?, world_id = '1' WHERE session_id IN (?, ?)").run(Math.floor(Date.now() / 1000), sid, sid2);
+  assert.equal((await post("/pm/session/battle-invite/create", { session_id: sid, opponent_player_id: cuid, battle_type: "PvP" })).error.code, "OPPONENT_PLAYER_ID_INVALID");
+  let inv = await post("/pm/session/battle-invite/create", { session_id: sid, opponent_player_id: uid2, battle_type: "PvP" });
+  assert.ok(inv.token && inv.battle_invite_id, JSON.stringify(inv)); assert.equal(inv.battle_invite_ttl, 20);
+  assert.equal((await post("/pm/session/battle-invite/create", { session_id: sid, opponent_player_id: uid2, battle_type: "PvP" })).error.code, "SENT_INVITE_PENDING");
+  let rec = (await ev(sid2)).find((e) => e.event === "battle_invite_received");
+  assert.equal(rec.data.token, inv.token); assert.equal(rec.data.from_player.player_id, cuid);
+  assert.ok(!(await post("/pm/session/battle-invite/response", { session_id: sid2, token: inv.token, accept: false })).error);
+  assert.ok((await ev(sid)).some((e) => e.event === "battle_invite_declined"));
+  inv = await post("/pm/session/battle-invite/create", { session_id: sid, opponent_player_id: uid2, battle_type: "PvP" });
+  assert.ok(!(await post("/pm/session/battle-invite/revoke", { session_id: sid, token: inv.token })).error);
+  assert.ok((await ev(sid2)).some((e) => e.event === "battle_invite_revoked"));
+  assert.equal((await post("/pm/session/battle-invite/response", { session_id: sid2, token: inv.token, accept: true })).error.code, "TOKEN_INVALID");
+  inv = await post("/pm/session/battle-invite/create", { session_id: sid, opponent_player_id: uid2, battle_type: "PvP" });
+  const acc = await post("/pm/session/battle-invite/response", { session_id: sid2, token: inv.token, accept: true });
+  assert.ok(!acc.error, JSON.stringify(acc) + JSON.stringify(inv));
+  const e1 = await ev(sid), e2 = await ev(sid2);
+  assert.ok(e1.some((e) => e.event === "battle_invite_accepted"));
+  const bs1 = e1.find((e) => e.event === "battle_start").data, bs2 = e2.find((e) => e.event === "battle_start").data;
+  assert.equal(bs1.battle_id, bs2.battle_id); assert.equal(bs1.battle_type, "PvP");
+  assert.equal(bs1.opponent.player_id, uid2); assert.equal(bs2.opponent.player_id, cuid); assert.equal(bs2.opponent.type, "PLAYER");
+  const atk = (bs, me) => {
+    const m = bs.player.owned_morties.find((x) => x.owned_morty_id === bs.player.active_owned_morty);
+    const a = m.owned_attacks.find((x) => x.pp !== 0);
+    return { session_id: me, battle_id: bs.battle_id, type: "ATTACK", owned_morty_id: m.owned_morty_id, move_id: a ? a.attack_id : "AttackStruggle" };
+  };
+  assert.equal((await post("/pm/session/battle-invite/create", { session_id: sid2, opponent_player_id: cuid, battle_type: "PvP" })).error.code, "OPPONENT_STATE_INVALID");
+  assert.ok(!(await post("/pm/session/battle/move", atk(bs1, sid))).error);
+  assert.ok(!(await ev(sid)).some((e) => e.event === "battle_turn_result")); // waits for the other player
+  assert.ok(!(await post("/pm/session/battle/move", atk(bs2, sid2))).error);
+  const t1 = (await ev(sid)).find((e) => e.event === "battle_turn_result").data, t2 = (await ev(sid2)).find((e) => e.event === "battle_turn_result").data;
+  assert.equal(t1.battle_id, bs1.battle_id); assert.deepEqual(t1.turn_datas.map((a) => a.type), t2.turn_datas.map((a) => a.type));
+  assert.ok(t1.turn_datas.some((a) => a.type === "ATTACK"));
+  if (t1.outcome === "CONTINUE" && t2.outcome === "CONTINUE") {
+    assert.ok(!(await post("/pm/session/battle/move", { session_id: sid2, battle_id: bs2.battle_id, type: "RUN" })).error);
+    const f1 = (await ev(sid)).find((e) => e.event === "battle_turn_result").data, f2 = (await ev(sid2)).find((e) => e.event === "battle_turn_result").data;
+    assert.equal(f1.outcome, "WIN"); assert.equal(f2.outcome, "RUN"); assert.equal(f1.battle_abandoned, true);
+  }
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM pm_pvp_battles").get().n, 0);
+  // a timed-out opponent forfeits
+  inv = await post("/pm/session/battle-invite/create", { session_id: sid, opponent_player_id: uid2, battle_type: "PvP" });
+  sqlite.prepare("UPDATE owned_mortys SET data = '{}' WHERE id IN ('pvp-m1', 'pvp-m2')").run();
+  assert.ok(!(await post("/pm/session/battle-invite/response", { session_id: sid2, token: inv.token, accept: true })).error);
+  const b3 = (await ev(sid)).find((e) => e.event === "battle_start").data; await ev(sid2);
+  assert.ok(!(await post("/pm/session/battle/move", atk(b3, sid))).error);
+  const row = sqlite.prepare("SELECT state FROM pm_pvp_battles WHERE id = ?").get(b3.battle_id);
+  const stt = JSON.parse(row.state); stt.sides[cuid].waitingSince -= 200;
+  sqlite.prepare("UPDATE pm_pvp_battles SET state = ? WHERE id = ?").run(JSON.stringify(stt), b3.battle_id);
+  await post("/pm/session/ping", { session_id: sid });
+  assert.equal((await ev(sid)).find((e) => e.event === "battle_turn_result").data.outcome, "WIN");
+  assert.equal((await ev(sid2)).find((e) => e.event === "battle_turn_result").data.outcome, "RUN");
+  sqlite.prepare("UPDATE decks SET morty_ids = '[]' WHERE user_id = ? AND is_active = 1").run(uid2);
+  sqlite.prepare("DELETE FROM owned_mortys WHERE id IN ('pvp-m1', 'pvp-m2')").run();
+  sqlite.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND is_active = 1").run(deck1, cuid);
+}
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, friends, trading, link, heal, buy-item, use-item, shiny potion");
 
 assert.equal((await get("/nope")).status, 404);

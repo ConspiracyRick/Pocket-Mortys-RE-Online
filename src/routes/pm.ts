@@ -151,10 +151,11 @@ export async function events(ctx: Ctx): Promise<Response> {
 
 // POST /pm/session/ping {session_id}
 export async function ping(ctx: Ctx): Promise<Response> {
-  const { sessionId } = await requireSession(ctx);
+  const { user, sessionId } = await requireSession(ctx);
   const t = now();
   await ctx.env.DB.prepare("UPDATE pm_sessions SET last_ping = ?, expires_at = ? WHERE session_id = ?")
     .bind(t, t + SESSION_TTL, sessionId).run();
+  await pvpCheckTimeout(ctx.env, user.id);
   return json({});
 }
 
@@ -1258,6 +1259,12 @@ export async function battleBot(ctx: Ctx): Promise<Response> {
 // POST /pm/session/battle/ready {session_id, battle_id}: queues battle_move_timer_started.
 export async function battleReady(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
+  const pvp = await loadPvp(ctx.env, user.id, b.battle_id);
+  if (pvp) {
+    await queueEvent(ctx.env, user.id, "battle_move_timer_started", { battle_id: pvp.row.id, phase_time_remaining: PVP_MOVE_TIMEOUT, phase_time_total: PVP_MOVE_TIMEOUT });
+    await pvpCheckTimeout(ctx.env, user.id);
+    return json({});
+  }
   const bt = await loadBattle(ctx.env, user.id, b.battle_id);
   if (!bt || bt.st.over) return pmError("BATTLE_ID_INVALID");
   await queueEvent(ctx.env, user.id, "battle_move_timer_started", { battle_id: bt.id, phase_time_remaining: 60, phase_time_total: 60 });
@@ -1284,6 +1291,8 @@ async function persistBattleMortys(env: Env, userId: string, list: BMorty[]): Pr
 // player Morty asks for a switch (FORCE_SWITCH) while others can fight; WIN gives the active Morty and the player XP.
 export async function battleMove(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
+  const pvp = await loadPvp(ctx.env, user.id, b.battle_id);
+  if (pvp) return pvpMove(ctx, user, b, pvp);
   const bt = await loadBattle(ctx.env, user.id, b.battle_id);
   if (!bt || bt.st.over) return pmError("BATTLE_ID_INVALID");
   const st = bt.st;
@@ -1919,4 +1928,267 @@ export async function challengeClaim(ctx: Ctx): Promise<Response> {
     challenge_reward: list.some((d) => (d.cooldown_expires as number) === 0 && (d.progress as number) >= (d.target as number)),
     challenge: list.find((d) => d.challenge_id === id), reward,
   });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Player vs player (NetworkBattleInviteAPI). POST /session/battle-invite/create {session_id, opponent_player_id,
+// battle_type (PvP | PvF)} -> SendInviteResponse {battle_invite_id, battle_type, battle_invite_ttl, token}; the
+// opponent gets battle_invite_received {battle_invite_id, battle_type, battle_invite_ttl, from_player (MPUserData),
+// token}. /session/battle-invite/response {session_id, token, accept}: accepting queues battle_invite_accepted for
+// the sender and battle_start for both; declining queues battle_invite_declined. /session/battle-invite/revoke
+// {session_id, token}: the opponent gets battle_invite_revoked. The battle: each player sends /session/battle/move;
+// once both moves are in (or the one switch a fainted Morty needs) the turn is resolved and both get
+// battle_turn_result from their side. RUN forfeits. A player who doesn't move within PVP_MOVE_TIMEOUT of the other
+// forfeits (checked when the other pings, readies or moves). The rules are the port's own, as for the other battles.
+
+const INVITE_TTL = 20;
+const PVP_MOVE_TIMEOUT = 90;
+
+type PvpSide = { mortys: BMorty[]; active: number; pending: { type: string; owned_morty_id: string; move_id: string } | null; mustSwitch: boolean; waitingSince: number };
+type PvpState = { sides: Record<string, PvpSide>; turn: number; over: boolean };
+
+async function userCard(env: Env, userId: string): Promise<Record<string, unknown> | null> {
+  const r = await env.DB.prepare("SELECT id, username, avatar_id, mp_xp FROM users WHERE id = ?").bind(userId).first<{ id: string; username: string; avatar_id: string; mp_xp: number }>();
+  return r ? { player_id: r.id, username: r.username, player_avatar_id: r.avatar_id, level: levelForXp(r.mp_xp ?? 0).level, type: "PLAYER" } : null;
+}
+
+async function inPvp(env: Env, userId: string): Promise<boolean> {
+  return !!(await env.DB.prepare("SELECT 1 AS ok FROM pm_pvp_battles WHERE user_a = ? OR user_b = ?").bind(userId, userId).first());
+}
+
+export async function battleInviteCreate(ctx: Ctx): Promise<Response> {
+  const { user, b, sessionId } = await requireSession(ctx);
+  const to = typeof b.opponent_player_id === "string" ? b.opponent_player_id : "";
+  const type = b.battle_type === "PvF" ? "PvF" : "PvP";
+  if (!to || to === user.id) return pmError("OPPONENT_PLAYER_ID_INVALID");
+  const t = now();
+  await ctx.env.DB.prepare("DELETE FROM pm_battle_invites WHERE expires_at <= ?").bind(t).run();
+  if (await ctx.env.DB.prepare("SELECT 1 AS ok FROM pm_battle_invites WHERE from_user = ?").bind(user.id).first()) return pmError("SENT_INVITE_PENDING");
+  const me = await ctx.env.DB.prepare("SELECT world_id FROM pm_sessions WHERE session_id = ?").bind(sessionId).first<{ world_id: string | null }>();
+  const them = await ctx.env.DB.prepare("SELECT world_id, state FROM pm_sessions WHERE user_id = ? AND last_ping > ? ORDER BY last_ping DESC LIMIT 1")
+    .bind(to, t - ROOM_ACTIVE).first<{ world_id: string | null; state: string | null }>();
+  if (!them) return pmError("OPPONENT_SESSION_INVALID");
+  // A friend can be challenged from anywhere; anyone else has to be in the same room.
+  if (type === "PvP" && (!me?.world_id || them.world_id !== me.world_id)) return pmError("OPPONENT_SESSION_INVALID");
+  if (type === "PvF" && !(await ctx.env.DB.prepare("SELECT 1 AS ok FROM pm_friends WHERE user_id = ? AND friend_id = ? AND status = 'accepted'").bind(user.id, to).first()))
+    return pmError("OPPONENT_PLAYER_ID_INVALID");
+  if (them.state === "BATTLE" || await inPvp(ctx.env, to)) return pmError("OPPONENT_STATE_INVALID");
+  if (await inPvp(ctx.env, user.id)) return pmError("FAILED");
+  if (!(await playerBattleMortys(ctx.env, user.id)).some((m) => m.hp > 0)) return pmError("FAILED");
+  const from = await userCard(ctx.env, user.id);
+  const id = randomId(16), token = randomId(24);
+  await ctx.env.DB.prepare("INSERT INTO pm_battle_invites (id, token, from_user, to_user, battle_type, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, token, user.id, to, type, t + INVITE_TTL, t).run();
+  await queueEvent(ctx.env, to, "battle_invite_received", { battle_invite_id: id, battle_type: type, battle_invite_ttl: INVITE_TTL, from_player: from, token });
+  return json({ battle_invite_id: id, battle_type: type, battle_invite_ttl: INVITE_TTL, token });
+}
+
+export async function battleInviteRevoke(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const inv = await ctx.env.DB.prepare("SELECT id, to_user FROM pm_battle_invites WHERE token = ? AND from_user = ?").bind(String(b.token ?? ""), user.id).first<{ id: string; to_user: string }>();
+  if (!inv) return pmError("TOKEN_INVALID");
+  await ctx.env.DB.prepare("DELETE FROM pm_battle_invites WHERE id = ?").bind(inv.id).run();
+  await queueEvent(ctx.env, inv.to_user, "battle_invite_revoked", { battle_invite_id: inv.id });
+  return json({});
+}
+
+function pvpStart(id: string, type: string, me: Record<string, unknown>, mine: PvpSide, foe: Record<string, unknown>, theirs: PvpSide): Record<string, unknown> {
+  return {
+    battle_id: id, battle_type: type,
+    player: { player_id: me.player_id, owned_morties: mine.mortys.map(bMortyDict), active_owned_morty: mine.mortys[mine.active].id, move_log: {} },
+    opponent: { ...foe, owned_morties: theirs.mortys.map(bMortyDict), active_owned_morty: theirs.mortys[theirs.active].id },
+    meta: {},
+  };
+}
+
+export async function battleInviteResponse(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const inv = await ctx.env.DB.prepare("SELECT id, from_user, battle_type, expires_at FROM pm_battle_invites WHERE token = ? AND to_user = ?")
+    .bind(String(b.token ?? ""), user.id).first<{ id: string; from_user: string; battle_type: string; expires_at: number }>();
+  if (!inv) return pmError("TOKEN_INVALID");
+  await ctx.env.DB.prepare("DELETE FROM pm_battle_invites WHERE id = ?").bind(inv.id).run();
+  if (inv.expires_at <= now()) return pmError("TOKEN_EXPIRED");
+  const accept = b.accept === true || b.accept === "true" || b.accept === 1;
+  if (!accept) {
+    await queueEvent(ctx.env, inv.from_user, "battle_invite_declined", { battle_invite_id: inv.id });
+    return json({});
+  }
+  if (await inPvp(ctx.env, user.id) || await inPvp(ctx.env, inv.from_user)) return pmError("FAILED");
+  const aM = await playerBattleMortys(ctx.env, inv.from_user), bM = await playerBattleMortys(ctx.env, user.id);
+  if (!aM.some((m) => m.hp > 0) || !bM.some((m) => m.hp > 0)) {
+    await queueEvent(ctx.env, inv.from_user, "battle_invite_declined", { battle_invite_id: inv.id });
+    return pmError("FAILED");
+  }
+  const t = now();
+  const side = (ms: BMorty[]): PvpSide => ({ mortys: ms, active: Math.max(0, ms.findIndex((m) => m.hp > 0)), pending: null, mustSwitch: false, waitingSince: t });
+  const st: PvpState = { sides: { [inv.from_user]: side(aM), [user.id]: side(bM) }, turn: 0, over: false };
+  const id = randomId(16);
+  await ctx.env.DB.prepare("INSERT INTO pm_pvp_battles (id, user_a, user_b, type, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, inv.from_user, user.id, inv.battle_type, JSON.stringify(st), t, t).run();
+  const cardA = (await userCard(ctx.env, inv.from_user))!, cardB = (await userCard(ctx.env, user.id))!;
+  await queueEvent(ctx.env, inv.from_user, "battle_invite_accepted", { battle_invite_id: inv.id, battle_type: inv.battle_type, opponent: cardB });
+  await queueEvent(ctx.env, inv.from_user, "battle_start", pvpStart(id, inv.battle_type, cardA, st.sides[inv.from_user], cardB, st.sides[user.id]));
+  await queueEvent(ctx.env, user.id, "battle_start", pvpStart(id, inv.battle_type, cardB, st.sides[user.id], cardA, st.sides[inv.from_user]));
+  // Everything else either player had pending is dropped.
+  await ctx.env.DB.prepare("DELETE FROM pm_battle_invites WHERE from_user IN (?, ?) OR to_user IN (?, ?)").bind(user.id, inv.from_user, user.id, inv.from_user).run();
+  return json({});
+}
+
+type PvpRow = { id: string; user_a: string; user_b: string; type: string; state: string; updated_at: number };
+
+async function loadPvp(env: Env, userId: string, battleId?: unknown): Promise<{ row: PvpRow; st: PvpState } | null> {
+  const row = battleId !== undefined
+    ? await env.DB.prepare("SELECT * FROM pm_pvp_battles WHERE id = ? AND (user_a = ? OR user_b = ?)").bind(String(battleId ?? ""), userId, userId).first<PvpRow>()
+    : await env.DB.prepare("SELECT * FROM pm_pvp_battles WHERE user_a = ? OR user_b = ? LIMIT 1").bind(userId, userId).first<PvpRow>();
+  return row ? { row, st: JSON.parse(row.state) } : null;
+}
+
+// Gives a KO's XP to the winner's active Morty and the player (as the trainer battles do); returns the xp_datas entry.
+async function koXp(env: Env, userId: string, me: BMorty, foe: BMorty, mult: number): Promise<Record<string, unknown>> {
+  const xp = Math.floor(Math.floor(((MP_MORTYS[foe.morty_id]?.[5] ?? 50) * foe.level) / 7) * mult);
+  me.xp += xp;
+  const levelAtStart = me.level;
+  while (me.level < 100 && me.xp >= me.level * me.level * me.level) {
+    me.level++;
+    const base = MP_MORTYS[me.morty_id];
+    if (base) {
+      const nm = statFor(base[0], me.level, true);
+      me.hp += nm - me.max;
+      me.max = nm;
+      me.atk = statFor(base[1], me.level, false);
+      me.def = statFor(base[2], me.level, false);
+      me.spd = statFor(base[3], me.level, false);
+    }
+  }
+  const before = levelForXp((await env.DB.prepare("SELECT mp_xp FROM users WHERE id = ?").bind(userId).first<{ mp_xp: number }>())?.mp_xp ?? 0).level;
+  await env.DB.prepare("UPDATE users SET mp_xp = mp_xp + ? WHERE id = ?").bind(xp, userId).run();
+  await challengeProgress(env, userId, "MortyLevelUp", me.level - levelAtStart);
+  await challengeProgress(env, userId, "PlayerLevelUp", levelForXp((await env.DB.prepare("SELECT mp_xp FROM users WHERE id = ?").bind(userId).first<{ mp_xp: number }>())?.mp_xp ?? 0).level - before);
+  return { owned_morty_id: me.id, xp_gained: xp, level: me.level, xp: me.xp };
+}
+
+// Resolves a turn once every move it needs is in (or a forfeit), queues both results and ends the battle if it's over.
+async function pvpResolve(env: Env, row: PvpRow, st: PvpState, forfeit: string | null): Promise<void> {
+  const [a, b] = [row.user_a, row.user_b];
+  const rnd = Math.random;
+  const acts: Record<string, unknown>[] = [];
+  const outcome: Record<string, string> = { [a]: "CONTINUE", [b]: "CONTINUE" };
+  const extra: Record<string, Record<string, unknown>> = { [a]: {}, [b]: {} };
+  const other = (u: string) => (u === a ? b : a);
+  const act = (u: string) => st.sides[u].mortys[st.sides[u].active];
+  if (forfeit) {
+    acts.push({ type: "RUN", attacker_player_id: forfeit, defender_player_id: other(forfeit), attacker_morty_datas: [bMortyDict(act(forfeit))], defender_morty_datas: [bMortyDict(act(other(forfeit)))] });
+    outcome[forfeit] = "RUN";
+    outcome[other(forfeit)] = "WIN";
+  } else {
+    const forced = [a, b].some((u) => st.sides[u].mustSwitch);
+    const movers = forced ? [a, b].filter((u) => st.sides[u].mustSwitch) : [a, b];
+    // Switches go first.
+    for (const u of movers) {
+      const s = st.sides[u];
+      if (s.pending?.type !== "SWITCH") continue;
+      s.active = s.mortys.findIndex((m) => m.id === s.pending!.owned_morty_id);
+      s.mustSwitch = false;
+      acts.push({ type: "SWITCH", owned_morty_id: act(u).id, attacker_player_id: u, defender_player_id: other(u), attacker_morty_datas: [bMortyDict(act(u))], defender_morty_datas: [bMortyDict(act(other(u)))] });
+      s.pending = null;
+    }
+    if (!forced) {
+      const speed = (m: BMorty) => m.spd * stageMul(m.stages.Speed ?? 0) * (m.paralysed ? 0.5 : 1);
+      const order = [a, b].filter((u) => st.sides[u].pending?.type === "ATTACK")
+        .sort((x, y) => speed(act(y)) - speed(act(x)) || (rnd() < 0.5 ? -1 : 1));
+      for (const u of order) {
+        const att = act(u), def = act(other(u));
+        const atk = st.sides[u].pending!.move_id;
+        st.sides[u].pending = null;
+        if (att.hp <= 0 || def.hp <= 0) continue;
+        if (att.paralysed && rnd() < 0.25) {
+          acts.push({ type: "PARALYSED", attack_id: atk, attacker_player_id: u, defender_player_id: other(u), attacker_morty_datas: [bMortyDict(att)], defender_morty_datas: [bMortyDict(def)] });
+          continue;
+        }
+        acts.push(doAttack(att, def, atk, u, other(u), rnd));
+      }
+      for (const u of [a, b]) {
+        const m = act(u);
+        if (!m.poisoned || m.hp <= 0) continue;
+        m.hp = Math.max(0, m.hp - Math.max(1, Math.floor(m.max / 8)));
+        acts.push({ type: "POISONED", attacker_player_id: u, defender_player_id: other(u), attacker_morty_datas: [bMortyDict(m)], defender_morty_datas: [] });
+      }
+      // KOs: the other side's active Morty gets the XP; a side with Mortys left has to switch, one without loses.
+      for (const u of [a, b]) {
+        if (act(u).hp > 0) continue;
+        const winner = other(u);
+        if (act(winner).hp > 0) extra[winner].xp_datas = [await koXp(env, winner, act(winner), act(u), 1.5)];
+        if (st.sides[u].mortys.some((m) => m.hp > 0)) {
+          st.sides[u].mustSwitch = true;
+          outcome[u] = "FORCE_SWITCH";
+        } else outcome[u] = "LOSE";
+      }
+      if (outcome[a] === "LOSE" || outcome[b] === "LOSE") {
+        for (const u of [a, b]) if (outcome[u] !== "LOSE") outcome[u] = "WIN";
+      }
+    }
+  }
+  st.turn++;
+  st.over = Object.values(outcome).some((o) => o === "WIN" || o === "LOSE" || o === "RUN");
+  for (const u of [a, b]) st.sides[u].waitingSince = now();
+  for (const u of [a, b]) await persistBattleMortys(env, u, st.sides[u].mortys);
+  if (st.over) {
+    await env.DB.prepare("DELETE FROM pm_pvp_battles WHERE id = ?").bind(row.id).run();
+    for (const u of [a, b]) {
+      if (outcome[u] !== "RUN") await challengeProgress(env, u, "BattleCompletePvP");
+      if (outcome[u] === "WIN") await challengeProgress(env, u, "BattleWinPvP");
+    }
+  } else {
+    await env.DB.prepare("UPDATE pm_pvp_battles SET state = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(st), now(), row.id).run();
+  }
+  for (const u of [a, b]) {
+    await queueEvent(env, u, "battle_turn_result", {
+      battle_id: row.id, outcome: outcome[u], battle_abandoned: !!forfeit && forfeit !== u, turn_datas: acts,
+      player_datas: { [u]: { ...extra[u], owned_morties: st.sides[u].mortys.map(bMortyDict) }, [other(u)]: { owned_morties: st.sides[other(u)].mortys.map(bMortyDict) } },
+    });
+  }
+}
+
+// The opponent of a player who has been waiting longer than PVP_MOVE_TIMEOUT for their move forfeits.
+export async function pvpCheckTimeout(env: Env, userId: string): Promise<void> {
+  const bt = await loadPvp(env, userId);
+  if (!bt || bt.st.over) return;
+  const foeId = bt.row.user_a === userId ? bt.row.user_b : bt.row.user_a;
+  const mine = bt.st.sides[userId], foe = bt.st.sides[foeId];
+  const theyOwe = foe.mustSwitch ? foe.pending?.type !== "SWITCH" : (!mine.mustSwitch && !!mine.pending && !foe.pending);
+  if (theyOwe && now() - mine.waitingSince > PVP_MOVE_TIMEOUT) await pvpResolve(env, bt.row, bt.st, foeId);
+}
+
+async function pvpMove(ctx: Ctx, user: { id: string }, b: Record<string, unknown>, bt: { row: PvpRow; st: PvpState }): Promise<Response> {
+  const { row, st } = bt;
+  const me = st.sides[user.id];
+  const type = String(b.type ?? "").toUpperCase();
+  if (type === "RUN") {
+    await pvpResolve(ctx.env, row, st, user.id);
+    return json({});
+  }
+  const foeId = row.user_a === user.id ? row.user_b : row.user_a;
+  const foe = st.sides[foeId];
+  if (foe.mustSwitch && !me.mustSwitch && type !== "ATTACK" && type !== "SWITCH") return pmError("TYPE");
+  if (type === "SWITCH") {
+    const idx = me.mortys.findIndex((m) => m.id === b.owned_morty_id);
+    if (idx < 0 || me.mortys[idx].hp <= 0 || idx === me.active) return pmError("MOVE_ID_OWNED_MORTY_INVALID");
+  } else if (type === "ATTACK") {
+    if (me.mustSwitch) return pmError("TYPE");
+    const m = me.mortys[me.active];
+    const moveId = String(b.move_id ?? "");
+    const slot = m.attacks.find((x) => x.attack_id === moveId);
+    const struggle = moveId === "AttackStruggle" && m.attacks.every((x) => x.pp === 0);
+    if (!struggle && (!slot || slot.pp === 0)) return pmError("MOVE_ID_ATTACK_INVALID");
+  } else {
+    // Items stay out of player battles in the port.
+    return pmError("TYPE");
+  }
+  me.pending = { type, owned_morty_id: String(b.owned_morty_id ?? ""), move_id: String(b.move_id ?? "") };
+  me.waitingSince = now();
+  const forced = me.mustSwitch || foe.mustSwitch;
+  const ready = forced ? [me, foe].every((s) => !s.mustSwitch || s.pending?.type === "SWITCH") : !!foe.pending;
+  if (ready) await pvpResolve(ctx.env, row, st, null);
+  else await ctx.env.DB.prepare("UPDATE pm_pvp_battles SET state = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(st), now(), row.id).run();
+  return json({});
 }

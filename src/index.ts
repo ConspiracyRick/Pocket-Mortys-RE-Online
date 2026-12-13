@@ -109,6 +109,9 @@ const routes: [string, string, Handler][] = [
   ["POST", "/pm/trading/cancel-trade-offer", pm.tradingCancelTradeOffer],
   ["POST", "/pm/session/battle/ready", pm.battleReady],
   ["POST", "/pm/session/battle/move", pm.battleMove],
+  ["POST", "/pm/session/battle-invite/create", pm.battleInviteCreate],
+  ["POST", "/pm/session/battle-invite/response", pm.battleInviteResponse],
+  ["POST", "/pm/session/battle-invite/revoke", pm.battleInviteRevoke],
   ["POST", "/pm/session/battle/events", pm.battleEvents],
 ];
 
