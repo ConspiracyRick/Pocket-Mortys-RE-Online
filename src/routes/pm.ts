@@ -23,15 +23,17 @@ const KEEP_ALIVE = 90;      // the client drops the session after this long with
 const SESSION_TTL = 6 * 3600;
 
 // The multiplayer dimensions (MPWorldDefs.SetUp reads world_id and player_level {min, max}). The original level
-// bands came from the live servers; these are the port's defaults.
+// bands came from the live servers; 1-4 are the port's defaults. The update notes give the unlock levels of the
+// paid dimensions: Anime "at level 5" (2.35.0), Anatomy Park "at level 10" (2.37.0); Froopyland's 15 is a guess.
+// They were real-money packs (IAPMPDimension5/6/7Pack, $11.99 / $9.99 / $9.99); the port gives them free.
 const WORLDS = [
   { world_id: "1", player_level: { min: 1, max: 10 } },
   { world_id: "2", player_level: { min: 5, max: 20 } },
   { world_id: "3", player_level: { min: 10, max: 30 } },
   { world_id: "4", player_level: { min: 20, max: 40 } },
-  { world_id: "5", player_level: { min: 30, max: 50 } },
-  { world_id: "6", player_level: { min: 40, max: 60 } },
-  { world_id: "7", player_level: { min: 50, max: 100 } },
+  { world_id: "5", player_level: { min: 5, max: 100 } },
+  { world_id: "6", player_level: { min: 10, max: 100 } },
+  { world_id: "7", player_level: { min: 15, max: 100 } },
 ];
 const ROOM_ACTIVE = 120; // a session counts as present in its room if it pinged within this many seconds
 
@@ -2338,7 +2340,9 @@ const ARENA_WEEK = 7 * 86400;
 const ARENA_GRACE = 3600;
 const ARENA_WIN = 25;
 const ARENA_LOSE = 10;
-const ARENA_PREMIUM_COST = 1;
+// pocketmortys.net Fight Pits guide: 1 Isotope per fight (max 5, one back every 30 minutes), or 2 Club Rick coupons
+// when out of Isotopes.
+const ARENA_PREMIUM_COST = 2;
 const ARENA_BOT_ID = "B0700000-0000-0000-0000-000000000001"; // MPArenaModeDefs.BOT_ID
 const ARENA_BOT_MORTYS = ["MortyDefault", "MortyMcPicklemorty", "MortyCopper", "MortyGolden", "MortyHammerhead", "MortyRaisedByWolves", "MortyCronenberg", "MortyEvil"];
 

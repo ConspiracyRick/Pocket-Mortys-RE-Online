@@ -38,3 +38,12 @@ is marked.
 - Endpoints the original client has that the port hasn't served yet: /session/collect-pickup,
   /session/battle-boss, /lte/fyre/events/list, /moving-mortys/*, /promos/active, /event/check,
   /event/pendingRewards, /session/incentive/reject, /session/owned_morties/learn-attacks.
+
+## pocketmortys.net guides and update notes
+- Fight Pits (the arena): 1 Isotope per fight, max 5, one back every 30 minutes; out of Isotopes a fight
+  costs 2 Club Rick coupons; up to 5 Mortys; losing costs nothing; a unique Morty goes to the top-ranked players.
+- Update notes: Anime dimension (2.35.0) unlocks for purchase at level 5, Anatomy Park (2.37.0) at level 10.
+  2.34.0 added the storage system (expandable Morty slots up to 750, 3 more deck slots). 2.36.0 added Shiny Potions
+  (two hours). The APK's IAPInfo shows dimensions 5-7 were real-money packs.
+- Formulas guide: stats, XP, combination level and EV rules; these match the decompiled MortyData / MortyDefs.
+  Where they differ (the XP level factor has no upper cap in the code), the code wins.
