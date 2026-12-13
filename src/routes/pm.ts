@@ -210,6 +210,7 @@ export async function playerDetails(ctx: Ctx): Promise<Response> {
     owned_avatars: [{ player_avatar_id: user.avatar_id }],
     tags: [],
     owned_items: await ownedItems(ctx.env, user.id),
+    challenge_reward: await anyChallengeClaimable(ctx.env, user.id),
     // MPShinyPotionData.SetupFromDict: one entry with the end time while a potion runs, none otherwise.
     play_shiny_potion: shinyUntil > now() ? [{ end_usage_time: new Date(shinyUntil * 1000).toISOString() }] : [],
     // MPOpponentData.SetFromDict reads "owned_morties"; "morties" is kept for older clients.
@@ -622,6 +623,7 @@ export async function useRecipe(ctx: Ctx): Promise<Response> {
     `INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, 1)
      ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = quantity + 1`
   ).bind(user.id, recipe.result).run();
+  await challengeProgress(ctx.env, user.id, "Craft");
   const after = (await ctx.env.DB.prepare(`SELECT item_id, quantity FROM pm_items WHERE user_id = ? AND item_id IN (${ids.map(() => "?").join(",")})`)
     .bind(user.id, ...ids).all<{ item_id: string; quantity: number }>()).results ?? [];
   const count = new Map(after.map((r) => [r.item_id, r.quantity]));
@@ -1218,6 +1220,7 @@ export async function battleWild(ctx: Ctx): Promise<Response> {
     opponent: { wild_morty_id: wildKey ?? enemy.id, morty_id: mortyId, owned_morties: [bMortyDict(enemy)], active_owned_morty: enemy.id },
     meta: {},
   });
+  await challengeProgress(ctx.env, user.id, "WildMorty");
   return json({});
 }
 
@@ -1397,6 +1400,7 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     const reward = { type: "MORTY", morty_id: caught.morty_id, level: caught.level, variant: caught.variant, amount: 1, amount_received: 1, added_to_active_deck: false, owned_morty: owned };
     (acts[acts.length - 1] as Record<string, unknown>).reward = reward;
     playerData.rewards = [reward];
+    await challengeProgress(ctx.env, user.id, "BattleCatchPvWM");
   }
   if (outcome !== "RUN" && outcome !== "CAUGHT") {
     const nextFoe = st.enemy.findIndex((m) => m.hp > 0);
@@ -1404,6 +1408,7 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
       outcome = nextFoe < 0 ? "WIN" : "CONTINUE";
       const xp = Math.floor(((MP_MORTYS[foe.morty_id]?.[5] ?? 50) * foe.level) / 7) * (bt.type === "PvB" ? 1.5 : 1) | 0;
       me.xp += xp;
+      const levelAtStart = me.level;
       while (me.level < 100 && me.xp >= me.level * me.level * me.level) {
         me.level++;
         const base = MP_MORTYS[me.morty_id];
@@ -1416,7 +1421,10 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
           me.spd = statFor(base[3], me.level, false);
         }
       }
+      const lvBefore = levelForXp((await ctx.env.DB.prepare("SELECT mp_xp FROM users WHERE id = ?").bind(user.id).first<{ mp_xp: number }>())?.mp_xp ?? 0).level;
       await ctx.env.DB.prepare("UPDATE users SET mp_xp = mp_xp + ? WHERE id = ?").bind(xp, user.id).run();
+      await challengeProgress(ctx.env, user.id, "MortyLevelUp", me.level - levelAtStart);
+      await challengeProgress(ctx.env, user.id, "PlayerLevelUp", levelForXp((await ctx.env.DB.prepare("SELECT mp_xp FROM users WHERE id = ?").bind(user.id).first<{ mp_xp: number }>())?.mp_xp ?? 0).level - lvBefore);
       playerData.xp_datas = [{ owned_morty_id: me.id, xp_gained: xp, level: me.level, xp: me.xp }];
       playerData.player_xp_datas = { xp_gained: xp };
       if (nextFoe >= 0) {
@@ -1436,6 +1444,11 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   await persistBattleMortys(ctx.env, user.id, st.player);
   if (st.over) {
     await ctx.env.DB.prepare("DELETE FROM pm_battles WHERE id = ?").bind(bt.id).run();
+    // Trainer battles (other players and bot trainers) count for the PvP challenges.
+    if (bt.type === "PvP" || bt.type === "PvB") {
+      if (outcome !== "RUN") await challengeProgress(ctx.env, user.id, "BattleCompletePvP");
+      if (outcome === "WIN") await challengeProgress(ctx.env, user.id, "BattleWinPvP");
+    }
     // The room's wild Morty: beaten ones leave the world, otherwise it's free again.
     if (st.wildId && st.wildId.startsWith("bot-")) {
       await (outcome === "WIN"
@@ -1532,6 +1545,8 @@ export async function friendRequest(ctx: Ctx): Promise<Response> {
       ctx.env.DB.prepare("UPDATE pm_friends SET status = 'accepted' WHERE user_id = ? AND friend_id = ?").bind(to, user.id),
       ctx.env.DB.prepare("INSERT INTO pm_friends (user_id, friend_id, status, created_at) VALUES (?, ?, 'accepted', ?)").bind(user.id, to, now()),
     ]);
+    await challengeProgress(ctx.env, user.id, "FriendAdd");
+    await challengeProgress(ctx.env, to, "FriendAdd");
   } else {
     await ctx.env.DB.prepare("INSERT INTO pm_friends (user_id, friend_id, status, created_at) VALUES (?, ?, 'pending', ?)").bind(user.id, to, now()).run();
   }
@@ -1556,6 +1571,8 @@ export async function friendResponse(ctx: Ctx): Promise<Response> {
     ctx.env.DB.prepare(`INSERT INTO pm_friends (user_id, friend_id, status, created_at) VALUES (?, ?, 'accepted', ?)
       ON CONFLICT (user_id, friend_id) DO UPDATE SET status = 'accepted'`).bind(user.id, from, now()),
   ]);
+  await challengeProgress(ctx.env, user.id, "FriendAdd");
+  await challengeProgress(ctx.env, from, "FriendAdd");
   return json({});
 }
 
@@ -1803,4 +1820,90 @@ export async function tradingCancelTradeOffer(ctx: Ctx): Promise<Response> {
     ctx.env.DB.prepare("DELETE FROM pm_trade_offers WHERE id = ?").bind(o.id),
   ]);
   return json({});
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Challenges (NetworkPlayerAPI.GetChallenges / ClaimChallenge, MPChallengeData dicts). The ids, tags and texts are the
+// v2.41.0 standing challenges (Challenge page of the localisation); the targets and rewards are the port's (the
+// original's came from its servers). Each is daily: once claimed it reopens CHALLENGE_COOLDOWN_SECONDS later with its
+// progress reset. Donations, crates and friend battles aren't in the port, so their challenges are left out.
+const CHALLENGE_COOLDOWN_SECONDS = 24 * 3600;
+type ChallengeDef = { tag: string; target: number; rewardType: "COIN" | "COUPON" | "ITEM"; rewardId: string; amount: number };
+const MP_CHALLENGES: Record<string, ChallengeDef> = {
+  ChallengeWildMorty: { tag: "WildMorty", target: 5, rewardType: "COIN", rewardId: "", amount: 100 },
+  ChallengePvWMCatch: { tag: "BattleCatchPvWM", target: 3, rewardType: "ITEM", rewardId: "ItemMortyChip", amount: 1 },
+  ChallengeCraft: { tag: "Craft", target: 2, rewardType: "ITEM", rewardId: "ItemSerum", amount: 1 },
+  ChallengeLevelMorty: { tag: "MortyLevelUp", target: 5, rewardType: "COIN", rewardId: "", amount: 150 },
+  ChallengeLevelPlayer: { tag: "PlayerLevelUp", target: 1, rewardType: "COUPON", rewardId: "", amount: 1 },
+  ChallengeFriend: { tag: "FriendAdd", target: 1, rewardType: "COIN", rewardId: "", amount: 100 },
+  ChallengePvPComplete: { tag: "BattleCompletePvP", target: 3, rewardType: "COIN", rewardId: "", amount: 150 },
+  ChallengePvPWin: { tag: "BattleWinPvP", target: 3, rewardType: "COUPON", rewardId: "", amount: 1 },
+};
+
+// Counts n towards every open challenge with this tag (capped at its target; claimed ones wait for their cooldown).
+async function challengeProgress(env: Env, userId: string, tag: string, n = 1): Promise<void> {
+  if (n <= 0) return;
+  const t = now();
+  const stmts = Object.entries(MP_CHALLENGES).filter(([, c]) => c.tag === tag).map(([id, c]) =>
+    env.DB.prepare(`INSERT INTO pm_challenges (user_id, challenge_id, progress, cooldown_until) VALUES (?, ?, MIN(?, ?), 0)
+      ON CONFLICT (user_id, challenge_id) DO UPDATE SET progress = CASE WHEN cooldown_until > ? THEN progress ELSE MIN(?, progress + ?) END`)
+      .bind(userId, id, n, c.target, t, c.target, n));
+  if (stmts.length) await env.DB.batch(stmts);
+}
+
+async function challengeDicts(env: Env, userId: string): Promise<Record<string, unknown>[]> {
+  const rows = (await env.DB.prepare("SELECT challenge_id, progress, cooldown_until FROM pm_challenges WHERE user_id = ?").bind(userId)
+    .all<{ challenge_id: string; progress: number; cooldown_until: number }>()).results ?? [];
+  const byId = new Map(rows.map((r) => [r.challenge_id, r]));
+  const t = now();
+  return Object.entries(MP_CHALLENGES).map(([id, c]) => {
+    const r = byId.get(id);
+    const cooling = !!r && r.cooldown_until > t;
+    return { challenge_id: id, target: c.target, progress: cooling ? 0 : Math.min(c.target, r?.progress ?? 0), reward_type: c.rewardType,
+      reward_id: c.rewardId, reward_amount: c.amount, cooldown_expires: cooling ? r!.cooldown_until : 0, is_daily: 1, tag: c.tag, tag_id: "" };
+  });
+}
+
+// Whether any challenge is ready to claim (MPPlayerData's challenge_reward flag).
+async function anyChallengeClaimable(env: Env, userId: string): Promise<boolean> {
+  return (await challengeDicts(env, userId)).some((d) => (d.cooldown_expires as number) === 0 && (d.progress as number) >= (d.target as number));
+}
+
+// POST /pm/session/challenge/list {session_id} -> [MPChallengeData dicts].
+export async function challengeList(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  return json(await challengeDicts(ctx.env, user.id));
+}
+
+// POST /pm/session/challenge/claim-reward {session_id, challenge_id} -> ClaimChallengesResponse {challenge_reward
+// (another one is ready), challenge (the claimed one, now cooling down), reward (MPRewardData dict)}. eClaimChallengeError
+// FAILED when it isn't complete or is cooling down.
+export async function challengeClaim(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const id = typeof b.challenge_id === "string" ? b.challenge_id : "";
+  const c = Object.prototype.hasOwnProperty.call(MP_CHALLENGES, id) ? MP_CHALLENGES[id] : undefined;
+  if (!c) return pmError("FAILED");
+  const t = now();
+  // Claiming resets it atomically, so a double tap can't claim twice.
+  const done = await ctx.env.DB.prepare("UPDATE pm_challenges SET progress = 0, cooldown_until = ? WHERE user_id = ? AND challenge_id = ? AND progress >= ? AND cooldown_until <= ?")
+    .bind(t + CHALLENGE_COOLDOWN_SECONDS, user.id, id, c.target, t).run();
+  if (!done.meta.changes) return pmError("FAILED");
+  let reward: Record<string, unknown>;
+  if (c.rewardType === "ITEM") {
+    const have = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?").bind(user.id, c.rewardId).first<{ quantity: number }>();
+    const got = Math.max(0, Math.min(c.amount, MP_ITEM_LIMIT - (have?.quantity ?? 0)));
+    if (got > 0) await ctx.env.DB.prepare(`INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, ?)
+      ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = quantity + ?`).bind(user.id, c.rewardId, got, got).run();
+    reward = { type: "ITEM", item_id: c.rewardId, amount: c.amount, amount_received: got, quantity: (have?.quantity ?? 0) + got };
+  } else {
+    const col = c.rewardType === "COIN" ? "coins" : "coupons";
+    await ctx.env.DB.prepare(`UPDATE users SET ${col} = ${col} + ? WHERE id = ?`).bind(c.amount, user.id).run();
+    const after = await ctx.env.DB.prepare(`SELECT ${col} AS n FROM users WHERE id = ?`).bind(user.id).first<{ n: number }>();
+    reward = { type: c.rewardType, amount: c.amount, amount_received: c.amount, quantity: after?.n ?? 0 };
+  }
+  const list = await challengeDicts(ctx.env, user.id);
+  return json({
+    challenge_reward: list.some((d) => (d.cooldown_expires as number) === 0 && (d.progress as number) >= (d.target as number)),
+    challenge: list.find((d) => d.challenge_id === id), reward,
+  });
 }

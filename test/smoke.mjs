@@ -225,6 +225,18 @@ sqlite.prepare("UPDATE pm_items SET quantity = 1 WHERE user_id = ? AND item_id =
 assert.equal((await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeSerum" })).error.code, "RECIPE_ITEM_RESULT_LIMIT");
 sqlite.prepare("UPDATE pm_items SET quantity = 2 WHERE user_id = ? AND item_id = 'ItemSerum'").run(cuid);
 sqlite.prepare("DELETE FROM pm_items WHERE user_id = ? AND item_id IN ('ItemBattery', 'ItemFleeb')").run(cuid);
+// Challenges: the craft counted once; a completed one is claimed once, then cools down for a day.
+const chl = await post("/pm/session/challenge/list", { session_id: sid });
+const cc = Object.values(chl).find((c) => c && c.challenge_id === "ChallengeCraft"); // (the test helper spreads the array into an object)
+assert.deepEqual([cc.progress, cc.target, cc.tag, cc.cooldown_expires, cc.is_daily], [1, 2, "Craft", 0, 1]);
+assert.equal((await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: "ChallengeCraft" })).error.code, "FAILED");
+sqlite.prepare("UPDATE pm_challenges SET progress = 2 WHERE user_id = ? AND challenge_id = 'ChallengeCraft'").run(cuid);
+assert.equal((await post("/pm/session/player-details", { session_id: sid })).challenge_reward, true);
+const ccl = await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: "ChallengeCraft" });
+assert.deepEqual([ccl.reward.type, ccl.reward.item_id, ccl.reward.amount_received], ["ITEM", "ItemSerum", 1]);
+assert.ok(ccl.challenge.cooldown_expires > Date.now() / 1000 + 23 * 3600); assert.equal(ccl.challenge.progress, 0);
+assert.equal((await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: "ChallengeCraft" })).error.code, "FAILED");
+sqlite.prepare("UPDATE pm_items SET quantity = 2 WHERE user_id = ? AND item_id = 'ItemSerum'").run(cuid);
 // Morty Lab: a level-5 MortyDefault can only know AttackOutburst (level 1); a higher-level attack or someone else's Morty is refused.
 sqlite.prepare("UPDATE users SET coupons = 0 WHERE id = ?").run(cuid);
 assert.equal((await post("/pm/session/owned_morties/learn_attacks", { session_id: sid, owned_morties: [{ owned_morty_id: hu.ids[0], attack_ids: ["AttackOutburst"] }], morty_labs: true })).error.code, "MORTY_LABS_INVALID"); // no credit
