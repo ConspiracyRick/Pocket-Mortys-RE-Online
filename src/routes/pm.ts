@@ -190,6 +190,7 @@ export async function playerDetails(ctx: Ctx): Promise<Response> {
   const lv = levelForXp(xp);
   const mortys = await ctx.env.DB.prepare("SELECT id, morty_id, level, xp, data, locked, mp_locked FROM owned_mortys WHERE user_id = ?")
     .bind(user.id).all<OwnedMortyRow>();
+  const slots = await playerSlots(ctx.env, user.id);
   const decks = await ctx.env.DB.prepare("SELECT slot, morty_ids, is_active FROM decks WHERE user_id = ? ORDER BY slot")
     .bind(user.id).all<{ slot: number; morty_ids: string; is_active: number }>();
   const deckRows = decks.results ?? [];
@@ -209,8 +210,8 @@ export async function playerDetails(ctx: Ctx): Promise<Response> {
     currency: { coins: user.coins, coupons: user.coupons },
     decks: deckRows.map((d) => ({ deck_id: d.slot, owned_morty_ids: safeJson(d.morty_ids, []), is_active: !!d.is_active })),
     active_deck_id: active,
-    decks_owned: Math.max(1, deckRows.length),
-    morty_slots: 750,
+    decks_owned: slots.decks_owned,
+    morty_slots: slots.morty_slots,
     owned_avatars: (await ownedAvatars(ctx.env, user.id, user.avatar_id)).map((a) => ({ player_avatar_id: a })),
     tags: [],
     owned_items: await ownedItems(ctx.env, user.id),
@@ -2480,4 +2481,79 @@ export async function arenaBattleOver(env: Env, userId: string, outcome: string)
   const delta = outcome === "WIN" ? ARENA_WIN : -ARENA_LOSE;
   await env.DB.prepare("UPDATE pm_arena_scores SET score = MAX(0, score + ?), updated_at = ? WHERE event_id = ? AND user_id = ?")
     .bind(delta, now(), eventId, userId).run();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Deck and storage slots (NetworkPlayerAPI), with the v2.40.2 data's rules (DeckSlotsConfigsInfo / MortySlotsDataInfo
+// "MP"; v2.41.0 gave them away). /decks/slots/config and /morty/slots/config -> {config_data};
+// /session/decks/slots/buy -> PlayerPurchaseDeckResponse {deck_slots, coupons}; /session/morty/slots/buy ->
+// {morty_slots, coupons}; /session/morty/slots/ftue (10 Batteries, once) -> {morty_slots}.
+const DECK_SLOTS = { config_id: "MP", starting_deck_slots: 3, max_deck_slots: 9, cost_additional_slot: 5 };
+const MORTY_SLOTS = { config_id: "MP", starting_morty_slots: 350, max_morty_slots: 750, cost_additional_slot: 5, increment_slot_count: 100 };
+const SLOTS_FTUE_ITEM = "ItemBattery";
+const SLOTS_FTUE_COUNT = 10;
+
+type SlotsRow = { decks_owned: number; morty_slots: number; slots_ftue: number };
+
+// The player's slots (new players start with the config's), with a deck row for every owned slot.
+async function playerSlots(env: Env, userId: string): Promise<SlotsRow> {
+  let row = await env.DB.prepare("SELECT decks_owned, morty_slots, slots_ftue FROM pm_player_slots WHERE user_id = ?").bind(userId).first<SlotsRow>();
+  if (!row) {
+    row = { decks_owned: DECK_SLOTS.starting_deck_slots, morty_slots: MORTY_SLOTS.starting_morty_slots, slots_ftue: 0 };
+    await env.DB.prepare("INSERT OR IGNORE INTO pm_player_slots (user_id, decks_owned, morty_slots, slots_ftue) VALUES (?, ?, ?, 0)")
+      .bind(userId, row.decks_owned, row.morty_slots).run();
+  }
+  const have = (await env.DB.prepare("SELECT slot FROM decks WHERE user_id = ?").bind(userId).all<{ slot: number }>()).results ?? [];
+  const missing = [];
+  for (let i = 0; i < row.decks_owned; i++) if (!have.some((d) => d.slot === i)) missing.push(i);
+  if (missing.length) await env.DB.batch(missing.map((i) => env.DB.prepare("INSERT INTO decks (user_id, slot, morty_ids, is_active) VALUES (?, ?, '[]', ?)").bind(userId, i, have.length === 0 && i === 0 ? 1 : 0)));
+  return row;
+}
+
+export async function deckSlotsConfig(ctx: Ctx): Promise<Response> {
+  await requireSession(ctx);
+  return json({ config_data: DECK_SLOTS });
+}
+
+export async function mortySlotsConfig(ctx: Ctx): Promise<Response> {
+  await requireSession(ctx);
+  return json({ config_data: MORTY_SLOTS });
+}
+
+export async function buyDeckSlot(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const s = await playerSlots(ctx.env, user.id);
+  if (s.decks_owned >= DECK_SLOTS.max_deck_slots) return pmError("MAX_DECK_SLOTS");
+  const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?")
+    .bind(DECK_SLOTS.cost_additional_slot, user.id, DECK_SLOTS.cost_additional_slot).run();
+  if (!paid.meta.changes) return pmError("NOT_ENOUGH_COUPONS");
+  await ctx.env.DB.prepare("UPDATE pm_player_slots SET decks_owned = decks_owned + 1 WHERE user_id = ?").bind(user.id).run();
+  const after = await playerSlots(ctx.env, user.id);
+  const u = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
+  return json({ deck_slots: after.decks_owned, coupons: u?.coupons ?? 0 });
+}
+
+export async function buyMortySlots(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const s = await playerSlots(ctx.env, user.id);
+  if (s.morty_slots >= MORTY_SLOTS.max_morty_slots) return pmError("MAX_DECK_SLOTS");
+  const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?")
+    .bind(MORTY_SLOTS.cost_additional_slot, user.id, MORTY_SLOTS.cost_additional_slot).run();
+  if (!paid.meta.changes) return pmError("NOT_ENOUGH_COUPONS");
+  const slots = Math.min(MORTY_SLOTS.max_morty_slots, s.morty_slots + MORTY_SLOTS.increment_slot_count);
+  await ctx.env.DB.prepare("UPDATE pm_player_slots SET morty_slots = ? WHERE user_id = ?").bind(slots, user.id).run();
+  const u = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
+  return json({ morty_slots: slots, coupons: u?.coupons ?? 0 });
+}
+
+export async function mortySlotsFtue(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const s = await playerSlots(ctx.env, user.id);
+  if (s.slots_ftue) return pmError("ALREADY_COMPLETED_FTUE");
+  const used = await ctx.env.DB.prepare("UPDATE pm_items SET quantity = quantity - ? WHERE user_id = ? AND item_id = ? AND quantity >= ?")
+    .bind(SLOTS_FTUE_COUNT, user.id, SLOTS_FTUE_ITEM, SLOTS_FTUE_COUNT).run();
+  if (!used.meta.changes) return pmError("NOT_ENOUGH_ITEMS");
+  const slots = Math.min(MORTY_SLOTS.max_morty_slots, s.morty_slots + MORTY_SLOTS.increment_slot_count);
+  await ctx.env.DB.prepare("UPDATE pm_player_slots SET morty_slots = ?, slots_ftue = 1 WHERE user_id = ?").bind(slots, user.id).run();
+  return json({ morty_slots: slots });
 }

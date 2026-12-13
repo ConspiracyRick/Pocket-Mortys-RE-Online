@@ -172,8 +172,8 @@ const start = JSON.parse(first.split("data: ")[1]); assert.equal(start.session_i
 assert.equal((await post("/pm/session/ping", { session_id: sid })).status, 200);
 assert.equal((await post("/pm/session/state", { session_id: sid, state: "WORLD" })).status, 200);
 const pd = await post("/pm/session/player-details", { session_id: sid, include: [] });
-assert.equal(pd.username, "squanchy_pm"); assert.equal(pd.decks.length, 1);
-assert.deepEqual([pd.level, pd.xp, pd.xp_lower, pd.xp_upper, pd.active_deck_id, pd.decks_owned], [1, 0, 0, 100, 0, 1]);
+assert.equal(pd.username, "squanchy_pm"); assert.equal(pd.decks.length, 3);
+assert.deepEqual([pd.level, pd.xp, pd.xp_lower, pd.xp_upper, pd.active_deck_id, pd.decks_owned, pd.morty_slots], [1, 0, 0, 100, 0, 3, 350]);
 assert.equal((await post("/pm/session/player-details", { session_id: "nope-nope-nope" })).error.code, "SESSION_NOT_FOUND");
 assert.equal(start.worlds.length, 7); assert.equal(start.worlds[0].world_id, "1");
 const jr = await post("/pm/session/join-room", { session_id: sid, world_id: "1" });
@@ -635,6 +635,26 @@ assert.equal((await post("/pm/session/player-details", { session_id: sid })).own
   assert.equal((await post("/pm/arena/rewards/claim", { session_id: sid, event_id: "ARENA_LIVE_EVENT_1_7" })).error.code, "ALREADY_CLAIMED");
   sqlite.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND is_active = 1").run(deck1, cuid);
   sqlite.prepare("DELETE FROM owned_mortys WHERE id = 'ar-m1'").run();
+}
+// deck / storage slots (v2.40.2 rules)
+{
+  sqlite.prepare("DELETE FROM pm_player_slots WHERE user_id = ?").run(uid2);
+  let pd = await post("/pm/session/player-details", { session_id: sid2 });
+  assert.equal(pd.decks_owned, 3); assert.equal(pd.morty_slots, 350); assert.equal(Object.values(pd.decks).length >= 3, true);
+  assert.equal((await post("/pm/decks/slots/config", { session_id: sid2 })).config_data.cost_additional_slot, 5);
+  sqlite.prepare("UPDATE users SET coupons = 7 WHERE id = ?").run(uid2);
+  const bd = await post("/pm/session/decks/slots/buy", { session_id: sid2 });
+  assert.equal(bd.deck_slots, 4); assert.equal(bd.coupons, 2);
+  assert.equal((await post("/pm/session/decks/slots/buy", { session_id: sid2 })).error.code, "NOT_ENOUGH_COUPONS");
+  assert.equal((await post("/pm/session/morty/slots/ftue", { session_id: sid2 })).error.code, "NOT_ENOUGH_ITEMS");
+  sqlite.prepare("INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, 'ItemBattery', 10) ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = 10").run(uid2);
+  assert.equal((await post("/pm/session/morty/slots/ftue", { session_id: sid2 })).morty_slots, 450);
+  assert.equal((await post("/pm/session/morty/slots/ftue", { session_id: sid2 })).error.code, "ALREADY_COMPLETED_FTUE");
+  sqlite.prepare("UPDATE users SET coupons = 5 WHERE id = ?").run(uid2);
+  const bm = await post("/pm/session/morty/slots/buy", { session_id: sid2 });
+  assert.equal(bm.morty_slots, 550); assert.equal(bm.coupons, 0);
+  pd = await post("/pm/session/player-details", { session_id: sid2 });
+  assert.equal(pd.decks_owned, 4); assert.equal(pd.morty_slots, 550);
 }
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, friends, trading, link, heal, buy-item, use-item, shiny potion");
 
