@@ -1353,6 +1353,45 @@ export async function battleBot(ctx: Ctx): Promise<Response> {
   return json({});
 }
 
+// Scripted battles (NetworkBattleInviteAPI.SendInviteCustomBattle, battle type PvCB). The Anatomy Park FTUE fights
+// against Dr. Xenon Bloom, as a gameplay video shows them (NNed, "Pocket Mortys New Map Anatomy Park"; the client
+// only knows the ids AnatomyParkFTUE1..3). The disease Mortys there wear other Mortys' sprites under their own
+// names, so they're those Mortys here: Hepatitis A = Flu (Rock, rare), Gonorrhea = plain Morty (exotic; the sprite
+// looked like the default Morty - a guess), Hepatitis C = Hobo (Rock, epic), Tuberculosis = Shadow (Scissors, exotic;
+// it used Effete Charm, a Shadow Morty move), E. Coli = Blob (Paper, common; Aura and Vaporize), Bubonic Plague = Pale
+// (Scissors, exotic). With the player's best Morty at level 81 they were level 80, Tuberculosis 81: offsets from the
+// player's best level.
+const CUSTOM_BATTLES: Record<string, { username: string; avatar_id: string; team: [string, number][] }> = {
+  AnatomyParkFTUE1: { username: "Dr Xenon Bloom", avatar_id: "AvatarDrXenonBloom", team: [["MortyFlu", -1]] },
+  AnatomyParkFTUE2: { username: "Dr Xenon Bloom", avatar_id: "AvatarDrXenonBloom", team: [["MortyDefault", -1], ["MortyHobo", -1]] },
+  AnatomyParkFTUE3: { username: "Dr Xenon Bloom", avatar_id: "AvatarDrXenonBloom", team: [["MortyShadow", 0], ["MortyBlob", -1], ["MortyPale", -1]] },
+};
+
+// POST /pm/session/battle-custom-battle {session_id, battle_config_id}: starts the scripted battle; answers {} and
+// queues battle_start (PvCB). eSendInviteError FAILED for an unknown config or a deck with no Morty that can fight.
+export async function battleCustom(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const cfg = CUSTOM_BATTLES[typeof b.battle_config_id === "string" ? b.battle_config_id : ""];
+  if (!cfg) return pmError("FAILED");
+  const mine = await playerBattleMortys(ctx.env, user.id);
+  if (!mine.some((m) => m.hp > 0)) return pmError("FAILED");
+  const lv = Math.max(...mine.map((m) => m.level));
+  const enemy = cfg.team.map(([id, off]) => battleMorty("cbm-" + randomId(8), id, Math.max(1, Math.min(100, lv + off)), 0, {}, false));
+  const npcId = "npc-" + String(b.battle_config_id);
+  const st: BState = { player: mine, pActive: Math.max(0, mine.findIndex((m) => m.hp > 0)), enemy, eActive: 0, turn: 0, wildId: npcId, over: false };
+  const id = randomId(16);
+  await ctx.env.DB.prepare("INSERT INTO pm_battles (id, user_id, type, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(id, user.id, "PvCB", JSON.stringify(st), now(), now()).run();
+  await queueEvent(ctx.env, user.id, "battle_start", {
+    battle_id: id, battle_type: "PvCB",
+    player: { player_id: user.id, owned_morties: mine.map(bMortyDict), active_owned_morty: mine[st.pActive].id, move_log: {} },
+    opponent: { player_id: npcId, username: cfg.username, player_avatar_id: cfg.avatar_id, level: lv, type: "BOT",
+      owned_morties: enemy.map(bMortyDict), active_owned_morty: enemy[0].id },
+    meta: { battle_config_id: b.battle_config_id },
+  });
+  return json({});
+}
+
 // POST /pm/session/battle/ready {session_id, battle_id}: queues battle_move_timer_started.
 export async function battleReady(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
@@ -1403,7 +1442,7 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   let outcome = "CONTINUE";
   let itemsLeft: { item_id: string; quantity: number } | null = null;
   let caught: BMorty | null = null;
-  if (type === "RUN" && bt.type === "PvB") {
+  if (type === "RUN" && (bt.type === "PvB" || bt.type === "PvCB")) {
     return pmError("TYPE");
   } else if (type === "RUN") {
     acts.push({ type: "RUN", attacker_player_id: user.id, defender_player_id: enemyId, attacker_morty_datas: [bMortyDict(me)], defender_morty_datas: [bMortyDict(foe)] });
@@ -1514,7 +1553,7 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     const nextFoe = st.enemy.findIndex((m) => m.hp > 0);
     if (foe.hp <= 0) {
       outcome = nextFoe < 0 ? "WIN" : "CONTINUE";
-      const xp = xpEarned(me, foe, bt.type !== "PvB");
+      const xp = xpEarned(me, foe, bt.type !== "PvB" && bt.type !== "PvCB");
       me.xp += xp;
       const levelAtStart = me.level;
       gainEvs(me, foe.morty_id);

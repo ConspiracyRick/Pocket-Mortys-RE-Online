@@ -81,3 +81,13 @@ A level-50 player exploring Anatomy Park after the dimension quest (no quest sce
 89 wild encounters read from the battle screen (name + rarity label): the dimension's own Mortys plus Flannel,
 Fear Hole (common), Snot, Cocoon, Mushroom Pizza, Plumbus Worker (rare), Jetpack (epic) and exotics from every
 other dimension. Added to MP_DIMENSIONS["6"]. Wild Mortys there were level ~72-74.
+
+## Anatomy Park FTUE video (NNed, "Pocket Mortys New Map Anatomy Park", 6 min), checked 2026-12-14
+The whole dimension quest at player level 43 with a level-81 team: "You received the Anatomy Park dimension!", Rick
+and Ruben's intro at the portal, the Haunted Liver, then three fights against Dr Xenon Bloom ("You are challenged by
+Dr Xenon Bloom!", no running): 1) Hepatitis A Morty L80 (rare, Rock; used Immunization), 2) Gonorrhea Morty L80
+(exotic) + Hepatitis C Morty L80 (epic, Rock), after which he sends you to the Alveoli Forest, 3) in the intestines
+Tuberculosis Morty L81 (exotic, Scissors; Effete Charm) + E. Coli Morty L80 (common, Paper; Aura, Vaporize) +
+Bubonic Plague Morty L80 (exotic, Scissors). Then the all-access park pass and "You received the Dr. Xenon Bloom
+avatar." The disease Mortys reuse other Mortys' sprites (Flu, default Morty, Hobo, Shadow, Blob, Pale) - CUSTOM_BATTLES
+in pm.ts. Immunization is in no Morty's move list (server-side moves); the port uses the stand-ins' own moves.

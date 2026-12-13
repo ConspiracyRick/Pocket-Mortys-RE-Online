@@ -697,6 +697,18 @@ assert.equal((await post("/pm/session/player-details", { session_id: sid })).own
   pd = await post("/pm/session/player-details", { session_id: sid2 });
   assert.equal(pd.decks_owned, 4); assert.equal(pd.morty_slots, 550);
 }
+{
+  // Anatomy Park FTUE fights against Dr. Xenon Bloom (PvCB).
+  sqlite.prepare("UPDATE owned_mortys SET data = json_set(data, '$.hp', 999) WHERE user_id = ?").run(uid);
+  await post("/pm/session/battle/events", { session_id: sid });
+  assert.equal((await post("/pm/session/battle-custom-battle", { session_id: sid, battle_config_id: "Nope" })).error.code, "FAILED");
+  assert.ok(!(await post("/pm/session/battle-custom-battle", { session_id: sid, battle_config_id: "AnatomyParkFTUE3" })).error);
+  const cb = (await post("/pm/session/battle/events", { session_id: sid })).events.find((e) => e.event === "battle_start").data;
+  assert.equal(cb.battle_type, "PvCB");
+  assert.equal(cb.opponent.username, "Dr Xenon Bloom");
+  assert.deepEqual(cb.opponent.owned_morties.map((m) => m.morty_id), ["MortyShadow", "MortyBlob", "MortyPale"]);
+  assert.equal((await post("/pm/session/battle/move", { session_id: sid, battle_id: cb.battle_id, type: "RUN" })).error.code, "TYPE");
+}
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, friends, trading, link, heal, buy-item, use-item, shiny potion");
 
 assert.equal((await get("/nope")).status, 404);
