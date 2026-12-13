@@ -299,7 +299,7 @@ let outcome = "CONTINUE";
 for (let turn = 0; turn < 60 && ["CONTINUE", "FORCE_SWITCH"].includes(outcome); turn++) {
   const body = outcome === "FORCE_SWITCH"
     ? { session_id: sid, battle_id: bs.battle_id, type: "SWITCH", owned_morty_id: active.owned_morty_id }
-    : { session_id: sid, battle_id: bs.battle_id, type: "ATTACK", owned_morty_id: active.owned_morty_id, move_id: active.owned_attacks.find((a) => a.pp !== 0).attack_id };
+    : { session_id: sid, battle_id: bs.battle_id, type: "ATTACK", owned_morty_id: active.owned_morty_id, move_id: (active.owned_attacks.find((a) => a.pp !== 0) ?? { attack_id: "AttackStruggle" }).attack_id };
   assert.ok(!(await post("/pm/session/battle/move", body)).error);
   const tr = (await post("/pm/session/battle/events", { session_id: sid })).events.find((e) => e.event === "battle_turn_result").data;
   assert.ok(tr.turn_datas.length >= 1);
