@@ -37,3 +37,10 @@ export const RAID_REWARD_TIERS: RaidRewardTier[] = [
 export function raidRewardForRank(rank: number): RaidRewardTier | null {
   return RAID_REWARD_TIERS.find((t) => rank >= t.rank_min && rank <= t.rank_max) ?? null;
 }
+
+// What everyone who beats the boss gets on top of their rank tier: 2000 coins and 1 Morty chip. Seen on the raid
+// reward screen of the Project Mortys recompile (PocketVita server, 2026-12-13, boss Balthromaw in Mortyland); its
+// rank tiers matched RAID_REWARD_TIERS item for item (with brackets about a tenth the size, for a smaller player
+// count), so this is kept as the original's value until something better turns up.
+export const RAID_VICTORY_REWARD = { coins: 2000, items: [{ item_id: "ItemMortyChip", quantity: 1 }] };
+

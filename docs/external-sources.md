@@ -55,3 +55,14 @@ is marked.
 - The wiki's exotic / epic / rare / common Morty pools for dimensions 1-5 match src/mpDimensions.ts (from
   pocketmortys.net) once its duplicate rows are dropped (Dethklok Fan, Robot Chicken, Dethklok Morty). It has no
   pools for Anatomy Park or Froopyland.
+
+## Project Mortys recompile (PocketVita server), checked 2026-12-13
+A fan PC/PS Vita recompile of an older Pocket Mortys (Unity 2018.2, build 1.0.240) with its own server
+(game.pocketvita.download). Only facts were taken from it:
+- Stats: a level 5 Sailboat Morty (base 100/95/90/85) with IVs HP 4 / ATK 4 / DEF 8 / SPD 2 and no EVs showed
+  25 / 14 / 14 / 13 — exactly what statFor gives; HP IV is the truncated average of the other three. EVs show as a
+  percentage of the cap.
+- Raid reward screen: the same coins / credits / chips / special Morty per tier as RAID_REWARD_TIERS, with rank
+  brackets about 1/10 the size (1, 2, 3, 4-5, 6-10, 11-20, 21-30, 31-50, 51-75...), plus a VICTORY reward of
+  2000 coins and 1 Morty chip for everyone who beats the boss (RAID_VICTORY_REWARD).
+- It has no Anatomy Park or Froopyland quest code, so it doesn't help with those.
