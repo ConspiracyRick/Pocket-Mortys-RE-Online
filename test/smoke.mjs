@@ -540,8 +540,36 @@ assert.equal((await post("/pm/session/player-details", { session_id: sid })).own
   await post("/pm/session/ping", { session_id: sid });
   assert.equal((await ev(sid)).find((e) => e.event === "battle_turn_result").data.outcome, "WIN");
   assert.equal((await ev(sid2)).find((e) => e.event === "battle_turn_result").data.outcome, "RUN");
+  // a fainted Morty: only its player switches; the other sees the switch at the start of their next turn
+  sqlite.prepare("UPDATE owned_mortys SET data = '{}' WHERE id IN ('pvp-m1', 'pvp-m2')").run();
+  sqlite.prepare("UPDATE owned_mortys SET data = '{\"hp\":1}' WHERE id = 'pvp-m2'").run();
+  sqlite.prepare("INSERT INTO owned_mortys (id, user_id, morty_id, level, xp, data, created_at) VALUES ('pvp-m3', ?, 'MortyDefault', 5, 125, '{}', 0)").run(uid2);
+  sqlite.prepare("UPDATE decks SET morty_ids = '[\"pvp-m2\",\"pvp-m3\"]' WHERE user_id = ? AND is_active = 1").run(uid2);
+  inv = await post("/pm/session/battle-invite/create", { session_id: sid, opponent_player_id: uid2, battle_type: "PvP" });
+  assert.ok(!(await post("/pm/session/battle-invite/response", { session_id: sid2, token: inv.token, accept: true })).error);
+  const b4 = (await ev(sid)).find((e) => e.event === "battle_start").data, b4b = (await ev(sid2)).find((e) => e.event === "battle_start").data;
+  for (let i = 0; i < 6; i++) {
+    await post("/pm/session/battle/move", atk(b4, sid));
+    await post("/pm/session/battle/move", { ...atk(b4b, sid2), session_id: sid2 });
+    const r1 = (await ev(sid)).find((e) => e.event === "battle_turn_result").data, r2 = (await ev(sid2)).find((e) => e.event === "battle_turn_result").data;
+    if (r2.outcome !== "FORCE_SWITCH") { assert.notEqual(r1.outcome, "FORCE_SWITCH"); continue; }
+    assert.equal(r1.outcome, "CONTINUE");
+    assert.ok(!(await post("/pm/session/battle/move", atk(b4, sid))).error);
+    assert.ok(!(await post("/pm/session/battle/move", { session_id: sid2, battle_id: b4.battle_id, type: "SWITCH", owned_morty_id: "pvp-m3" })).error);
+    assert.ok(!(await ev(sid)).some((e) => e.event === "battle_turn_result"));
+    const sw = (await ev(sid2)).find((e) => e.event === "battle_turn_result").data;
+    assert.deepEqual(sw.turn_datas.map((a) => a.type), ["SWITCH"]); assert.equal(sw.outcome, "CONTINUE");
+    assert.ok(!(await post("/pm/session/battle/move", { session_id: sid2, battle_id: b4.battle_id, type: "ATTACK", owned_morty_id: "pvp-m3", move_id: atk(b4b, sid2).move_id })).error);
+    const n1 = (await ev(sid)).find((e) => e.event === "battle_turn_result").data;
+    assert.equal(n1.turn_datas[0].type, "SWITCH"); assert.equal(n1.turn_datas[0].owned_morty_id, "pvp-m3");
+    if (process.env.PVP_DEBUG) console.log("forced switch path ok");
+    break;
+  }
+  if (sqlite.prepare("SELECT COUNT(*) AS n FROM pm_pvp_battles").get().n) await post("/pm/session/battle/move", { session_id: sid, battle_id: b4.battle_id, type: "RUN" });
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM pm_pvp_battles").get().n, 0);
+  await ev(sid); await ev(sid2);
   sqlite.prepare("UPDATE decks SET morty_ids = '[]' WHERE user_id = ? AND is_active = 1").run(uid2);
-  sqlite.prepare("DELETE FROM owned_mortys WHERE id IN ('pvp-m1', 'pvp-m2')").run();
+  sqlite.prepare("DELETE FROM owned_mortys WHERE id IN ('pvp-m1', 'pvp-m2', 'pvp-m3')").run();
   sqlite.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND is_active = 1").run(deck1, cuid);
 }
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, friends, trading, link, heal, buy-item, use-item, shiny potion");

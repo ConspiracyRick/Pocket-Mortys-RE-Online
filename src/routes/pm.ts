@@ -1945,7 +1945,8 @@ const INVITE_TTL = 20;
 const PVP_MOVE_TIMEOUT = 90;
 
 type PvpSide = { mortys: BMorty[]; active: number; pending: { type: string; owned_morty_id: string; move_id: string } | null; mustSwitch: boolean; waitingSince: number };
-type PvpState = { sides: Record<string, PvpSide>; turn: number; over: boolean };
+// carry: acts a player hasn't been sent yet (the other side's forced switch, sent with that player's next turn).
+type PvpState = { sides: Record<string, PvpSide>; turn: number; over: boolean; carry?: Record<string, Record<string, unknown>[]> };
 
 async function userCard(env: Env, userId: string): Promise<Record<string, unknown> | null> {
   const r = await env.DB.prepare("SELECT id, username, avatar_id, mp_xp FROM users WHERE id = ?").bind(userId).first<{ id: string; username: string; avatar_id: string; mp_xp: number }>();
@@ -2076,6 +2077,7 @@ async function pvpResolve(env: Env, row: PvpRow, st: PvpState, forfeit: string |
   const extra: Record<string, Record<string, unknown>> = { [a]: {}, [b]: {} };
   const other = (u: string) => (u === a ? b : a);
   const act = (u: string) => st.sides[u].mortys[st.sides[u].active];
+  let recipients = [a, b];
   if (forfeit) {
     acts.push({ type: "RUN", attacker_player_id: forfeit, defender_player_id: other(forfeit), attacker_morty_datas: [bMortyDict(act(forfeit))], defender_morty_datas: [bMortyDict(act(other(forfeit)))] });
     outcome[forfeit] = "RUN";
@@ -2083,6 +2085,9 @@ async function pvpResolve(env: Env, row: PvpRow, st: PvpState, forfeit: string |
   } else {
     const forced = [a, b].some((u) => st.sides[u].mustSwitch);
     const movers = forced ? [a, b].filter((u) => st.sides[u].mustSwitch) : [a, b];
+    // A forced switch is answered to the switching player only; the other one (already choosing their next move)
+    // sees it at the start of their next turn.
+    if (forced) recipients = movers;
     // Switches go first.
     for (const u of movers) {
       const s = st.sides[u];
@@ -2138,15 +2143,19 @@ async function pvpResolve(env: Env, row: PvpRow, st: PvpState, forfeit: string |
       if (outcome[u] !== "RUN") await challengeProgress(env, u, "BattleCompletePvP");
       if (outcome[u] === "WIN") await challengeProgress(env, u, "BattleWinPvP");
     }
-  } else {
-    await env.DB.prepare("UPDATE pm_pvp_battles SET state = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(st), now(), row.id).run();
   }
-  for (const u of [a, b]) {
+  const carry = st.carry ?? {};
+  for (const u of [a, b]) if (!recipients.includes(u)) carry[u] = [...(carry[u] ?? []), ...acts];
+  st.carry = carry;
+  for (const u of recipients) {
+    const turnDatas = [...(carry[u] ?? []), ...acts];
+    delete carry[u];
     await queueEvent(env, u, "battle_turn_result", {
-      battle_id: row.id, outcome: outcome[u], battle_abandoned: !!forfeit && forfeit !== u, turn_datas: acts,
+      battle_id: row.id, outcome: outcome[u], battle_abandoned: !!forfeit && forfeit !== u, turn_datas: turnDatas,
       player_datas: { [u]: { ...extra[u], owned_morties: st.sides[u].mortys.map(bMortyDict) }, [other(u)]: { owned_morties: st.sides[other(u)].mortys.map(bMortyDict) } },
     });
   }
+  if (!st.over) await env.DB.prepare("UPDATE pm_pvp_battles SET state = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(st), now(), row.id).run();
 }
 
 // The opponent of a player who has been waiting longer than PVP_MOVE_TIMEOUT for their move forfeits.
