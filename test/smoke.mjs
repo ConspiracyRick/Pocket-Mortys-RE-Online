@@ -217,7 +217,7 @@ assert.equal((await post("/pm/session/recipe/use", { session_id: sid, recipe_id:
 assert.equal((await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeNope" })).error.code, "RECIPE_ID_INVALID");
 sqlite.prepare("INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, 'ItemBattery', 2), (?, 'ItemFleeb', 1)").run(cuid, cuid);
 const cr = await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeSerum" });
-assert.deepEqual(cr.result, { item_id: "ItemSerum", quantity: 3 });
+assert.deepEqual(cr.result, { type: "ITEM", item_id: "ItemSerum", amount: 1, amount_received: 1, quantity: 3 });
 assert.deepEqual(cr.owned_items.sort((a, b) => a.item_id.localeCompare(b.item_id)), [{ item_id: "ItemBattery", quantity: 1 }, { item_id: "ItemFleeb", quantity: 0 }]);
 assert.equal((await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeSerum" })).error.code, "RECIPE_ITEM_NOT_OWNED");
 sqlite.prepare("UPDATE pm_items SET quantity = 10 WHERE user_id = ? AND item_id = 'ItemSerum'").run(cuid);

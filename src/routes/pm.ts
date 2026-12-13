@@ -547,7 +547,7 @@ const MP_RECIPES: Record<string, { items: string[]; result: string }> = {
 };
 
 // POST /pm/session/recipe/use {session_id, recipe_id} -> PlayerCraftRecipeResponse {owned_items: [each ingredient's
-// new count], result: {item_id, quantity}}. Errors from eCraftRecipeError: RECIPE_ID_INVALID, RECIPE_ITEM_NOT_OWNED,
+// new count], result: the reward {type ITEM, item_id, amount, amount_received, quantity}}. Errors from eCraftRecipeError: RECIPE_ID_INVALID, RECIPE_ITEM_NOT_OWNED,
 // RECIPE_ITEM_RESULT_LIMIT (the made item is already at the bag limit).
 export async function useRecipe(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
@@ -580,7 +580,7 @@ export async function useRecipe(ctx: Ctx): Promise<Response> {
   const count = new Map(after.map((r) => [r.item_id, r.quantity]));
   return json({
     owned_items: [...need.keys()].filter((it) => it !== recipe.result).map((it) => ({ item_id: it, quantity: count.get(it) ?? 0 })),
-    result: { item_id: recipe.result, quantity: count.get(recipe.result) ?? 1 },
+    result: { type: "ITEM", item_id: recipe.result, amount: 1, amount_received: 1, quantity: count.get(recipe.result) ?? 1 },
   });
 }
 
