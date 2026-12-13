@@ -15,6 +15,7 @@ import { AttackEffect, MP_ATTACKS, MP_MORTYS } from "../mpBattleData.js";
 import { MP_AVATARS } from "../mpAvatars.js";
 import { currentEnergy } from "./arena.js";
 import { ARENA_REWARD_BRACKETS } from "../mpArena.js";
+import { pickWildMorty } from "../mpDimensions.js";
 
 const USERNAME = /^[A-Za-z0-9_\-]{3,20}$/;
 const PING_INTERVAL = 30;   // seconds between client pings
@@ -445,7 +446,10 @@ export async function wildMortys(env: Env, worldId: string): Promise<Record<stri
     if (tiles.length >= WILD_MIN_TILES) {
       const players = (await env.DB.prepare("SELECT pos_x, pos_z FROM pm_sessions WHERE world_id = ? AND last_ping > ? AND pos_x IS NOT NULL")
         .bind(worldId, t - ROOM_ACTIVE).all<{ pos_x: number; pos_z: number }>()).results ?? [];
-      const pool = [...(MP_MORTYS_BY_DIVISION[1] ?? []), ...(MP_MORTYS_BY_DIVISION[2] ?? [])].filter((id) => MP_MORTYS[id]);
+      const fallback = [...(MP_MORTYS_BY_DIVISION[1] ?? []), ...(MP_MORTYS_BY_DIVISION[2] ?? [])].filter((id) => MP_MORTYS[id]);
+      // Each dimension spawns its own Mortys (mpDimensions); the common/rare pool is only for an unknown world.
+      const pick = () => { const id = pickWildMorty(worldId); return id && MP_MORTYS[id] ? id : fallback[Math.floor(Math.random() * fallback.length)]; };
+      const pool = fallback;
       const taken = cur.map((w) => [w.x, w.z]);
       const ins = [];
       const added: WildRow[] = [];
@@ -453,7 +457,7 @@ export async function wildMortys(env: Env, worldId: string): Promise<Record<stri
         if (cur.length + ins.length >= WILD_MAX || !pool.length) break;
         const near = (pts: number[][], d: number) => pts.some(([px, pz]) => Math.abs(px - tile.x) + Math.abs(pz - tile.z) < d);
         if (near(taken, 3) || near(players.map((p) => [p.pos_x, p.pos_z]), 3)) continue;
-        const w: WildRow = { id: "wild-" + randomId(12), morty_id: pool[Math.floor(Math.random() * pool.length)], variant: Math.random() < 1 / 100 ? 1 : 0, x: tile.x, z: tile.z, state: "IDLE" };
+        const w: WildRow = { id: "wild-" + randomId(12), morty_id: pick(), variant: Math.random() < 1 / 100 ? 1 : 0, x: tile.x, z: tile.z, state: "IDLE" };
         taken.push([tile.x, tile.z]);
         added.push(w);
         ins.push(env.DB.prepare("INSERT INTO pm_wild_mortys (id, world_id, morty_id, variant, x, z, state, created_at, state_at) VALUES (?, ?, ?, ?, ?, ?, 'IDLE', ?, ?)")
@@ -1197,13 +1201,15 @@ async function playerBattleMortys(env: Env, userId: string): Promise<BMorty[]> {
 // battle against a wild Morty of the player's level band; answers {} and queues battle_start. eSendInviteError
 // FAILED when the deck has no Morty that can fight.
 export async function battleWild(ctx: Ctx): Promise<Response> {
-  const { user, b } = await requireSession(ctx);
+  const { user, sessionId, b } = await requireSession(ctx);
   const mine = await playerBattleMortys(ctx.env, user.id);
   if (!mine.some((m) => m.hp > 0)) return pmError("FAILED");
   const lv = Math.max(...mine.map((m) => m.level));
   const wildKey = typeof b.wild_morty_id === "string" && b.wild_morty_id ? b.wild_morty_id : null;
   const pool = [...(MP_MORTYS_BY_DIVISION[1] ?? []), ...(MP_MORTYS_BY_DIVISION[2] ?? [])].filter((id) => MP_MORTYS[id]);
-  let mortyId = pool[Math.floor(Math.random() * pool.length)] ?? "MortyDefault";
+  const sess = await ctx.env.DB.prepare("SELECT world_id FROM pm_sessions WHERE session_id = ?").bind(sessionId).first<{ world_id: string | null }>();
+  const dimPick = sess?.world_id ? pickWildMorty(sess.world_id) : null;
+  let mortyId = (dimPick && MP_MORTYS[dimPick] ? dimPick : pool[Math.floor(Math.random() * pool.length)]) ?? "MortyDefault";
   let variant = 0;
   if (wildKey && wildKey.startsWith("wild-")) {
     // A wild Morty from the room: it has to be free; it's held for this player until the battle ends.
