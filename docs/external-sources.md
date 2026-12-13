@@ -47,3 +47,11 @@ is marked.
   (two hours). The APK's IAPInfo shows dimensions 5-7 were real-money packs.
 - Formulas guide: stats, XP, combination level and EV rules; these match the decompiled MortyData / MortyDefs.
   Where they differ (the XP level factor has no upper cap in the code), the code wins.
+
+## Rick and Morty wiki: List of Pocket Mortys dimensions (checked 2026-12-13)
+- Minimum player level per dimension: Mortyland 1, Plumbubo Prime 51b 5, Mortopia 15, GF Mortanic 30, Anime 5,
+  Anatomy Park 10, Froopyland 15. WORLDS now uses these minimums (Mortopia was 10, GF Mortanic 20; Froopyland's 15
+  is confirmed).
+- The wiki's exotic / epic / rare / common Morty pools for dimensions 1-5 match src/mpDimensions.ts (from
+  pocketmortys.net) once its duplicate rows are dropped (Dethklok Fan, Robot Chicken, Dethklok Morty). It has no
+  pools for Anatomy Park or Froopyland.

@@ -22,15 +22,16 @@ const PING_INTERVAL = 30;   // seconds between client pings
 const KEEP_ALIVE = 90;      // the client drops the session after this long without a server keep-alive
 const SESSION_TTL = 6 * 3600;
 
-// The multiplayer dimensions (MPWorldDefs.SetUp reads world_id and player_level {min, max}). The original level
-// bands came from the live servers; 1-4 are the port's defaults. The update notes give the unlock levels of the
-// paid dimensions: Anime "at level 5" (2.35.0), Anatomy Park "at level 10" (2.37.0); Froopyland's 15 is a guess.
+// The multiplayer dimensions (MPWorldDefs.SetUp reads world_id and player_level {min, max}). The minimum levels are
+// the ones the Rick and Morty wiki lists (List of Pocket Mortys dimensions): Mortyland 1, Plumbubo Prime 51b 5,
+// Mortopia 15, GF Mortanic 30, Anime 5, Anatomy Park 10, Froopyland 15 (Anime and Anatomy Park also match the 2.35.0
+// / 2.37.0 update notes). The maximums came from the live servers and aren't known; these are the port's.
 // They were real-money packs (IAPMPDimension5/6/7Pack, $11.99 / $9.99 / $9.99); the port gives them free.
 const WORLDS = [
   { world_id: "1", player_level: { min: 1, max: 10 } },
   { world_id: "2", player_level: { min: 5, max: 20 } },
-  { world_id: "3", player_level: { min: 10, max: 30 } },
-  { world_id: "4", player_level: { min: 20, max: 40 } },
+  { world_id: "3", player_level: { min: 15, max: 30 } },
+  { world_id: "4", player_level: { min: 30, max: 40 } },
   { world_id: "5", player_level: { min: 5, max: 100 } },
   { world_id: "6", player_level: { min: 10, max: 100 } },
   { world_id: "7", player_level: { min: 15, max: 100 } },
