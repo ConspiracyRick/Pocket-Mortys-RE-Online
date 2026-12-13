@@ -198,13 +198,19 @@ assert.ok((await post("/session/deck/edit", { slot: 0, mortyIds: [hu.ids[0]], ac
 const hl = await post("/pm/session/heal", { session_id: sid });
 assert.equal(hl.streak, 0); assert.equal(hl.owned_morties.length, 1);
 assert.deepEqual([hl.owned_morties[0].owned_morty_id, hl.owned_morties[0].hp, hl.owned_morties[0].is_poisoned, hl.owned_morties[0].owned_attacks[0].pp], [hu.ids[0], 40, false, 10]);
+// prices from the v2.40.2 data: a Serum is 250 coins, a Shiny Potion 5 coupons
+sqlite.prepare("UPDATE users SET coins = 600, coupons = 0 WHERE id = (SELECT user_id FROM pm_sessions WHERE session_id = ?)").run(sid);
 const bi = await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemSerum" });
-assert.deepEqual(bi.result, { item_id: "ItemSerum", quantity: 1 }); assert.equal(typeof bi.coins, "number");
+assert.deepEqual(bi.result, { item_id: "ItemSerum", quantity: 1 }); assert.equal(bi.coins, 350);
+assert.equal((await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemMortyChip" })).error.code, "INSUFFICIENT_COINS");
+assert.equal((await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemShinyPotion" })).error.code, "INSUFFICIENT_COUPONS");
+sqlite.prepare("UPDATE users SET coupons = 5 WHERE id = (SELECT user_id FROM pm_sessions WHERE session_id = ?)").run(sid);
 assert.equal((await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemSerum" })).result.quantity, 2);
 assert.equal((await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemPureSerum" })).error.code, "ITEM_ID_INVALID");
 assert.equal((await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemSensationalSerum" })).error.code, "PLAYER_LEVEL");
 assert.equal((await post("/pm/session/use-shiny-potion", { session_id: sid })).error.code, "NOT_ENOUGH_SHINY_POTIONS");
-assert.equal((await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemShinyPotion" })).result.quantity, 1);
+const bsp = await post("/pm/session/buy-item", { session_id: sid, item_id: "ItemShinyPotion" });
+assert.equal(bsp.result.quantity, 1); assert.equal(bsp.coupons, 0);
 const sp = await post("/pm/session/use-shiny-potion", { session_id: sid });
 assert.deepEqual([sp.quantity, sp.shiny_potion_active, sp.shiny_potion_item_id], [0, true, "ItemShinyPotion"]); assert.ok(Date.parse(sp.end_usage_time) > Date.now());
 assert.equal((await post("/pm/session/use-shiny-potion", { session_id: sid })).error.code, "ALREADY_ACTIVE_SHINY_POTION");
@@ -576,6 +582,11 @@ assert.equal((await post("/pm/session/player-details", { session_id: sid })).own
 {
   assert.equal((await post("/pm/session/player-avatar/buy", { session_id: sid, player_avatar_id: "Nope" })).error.code, "PLAYER_AVATAR_ID_INVALID");
   assert.equal((await post("/pm/session/player-avatar/set-active", { session_id: sid, player_avatar_id: "AvatarScroogeRick" })).error.code, "PLAYER_AVATAR_NOT_OWNED");
+  // AvatarRickBeard is 2000 coins in the v2.40.2 data
+  sqlite.prepare("UPDATE users SET coins = 1999 WHERE id = ?").run(cuid);
+  assert.equal((await post("/pm/session/player-avatar/buy", { session_id: sid, player_avatar_id: "AvatarRickBeard" })).error.code, "INSUFFICIENT_COINS");
+  sqlite.prepare("UPDATE users SET coins = 2500 WHERE id = ?").run(cuid);
+  assert.equal((await post("/pm/session/player-avatar/buy", { session_id: sid, player_avatar_id: "AvatarRickBeard" })).coins, 500);
   const bought = await post("/pm/session/player-avatar/buy", { session_id: sid, player_avatar_id: "AvatarScroogeRick" });
   assert.equal(bought.result.player_avatar_id, "AvatarScroogeRick"); assert.equal(typeof bought.coins, "number");
   let pd = await post("/pm/session/player-details", { session_id: sid });

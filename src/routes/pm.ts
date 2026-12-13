@@ -471,18 +471,19 @@ export async function sessionToken(ctx: Ctx): Promise<Response> {
   return json({ ok: true, token, user: { id: user.id, username: user.username, avatar_id: user.avatar_id, coins: user.coins, coupons: user.coupons } });
 }
 
-// The multiplayer shop, from the v2.41.0 mpdata ItemInfo: the items with store_level >= 0, the player level that
-// unlocks each, and its price (cost in coins, mp_premium_cost in coupons). v2.41.0 ships every price as 0.
+// The multiplayer shop, from mpdata ItemInfo: the items with store_level >= 0, the player level that unlocks each,
+// and its price (cost in coins, mp_premium_cost in coupons; negative = not sold for that currency, charged as 0).
+// v2.41.0 ships every price as 0; these are the v2.40.2 APK's.
 const MP_SHOP: Record<string, { storeLevel: number; cost: number; premiumCost: number }> = {
-  ItemShinyPotion: { storeLevel: 0, cost: 0, premiumCost: 0 },
-  ItemMortyChip: { storeLevel: 0, cost: 0, premiumCost: 0 },
-  ItemSerum: { storeLevel: 0, cost: 0, premiumCost: 0 },
-  ItemGreatSerum: { storeLevel: 4, cost: 0, premiumCost: 0 },
-  ItemSensationalSerum: { storeLevel: 10, cost: 0, premiumCost: 0 },
-  ItemPoisonCure: { storeLevel: 0, cost: 0, premiumCost: 0 },
-  ItemParalysisCure: { storeLevel: 0, cost: 0, premiumCost: 0 },
-  ItemPlutonicRock: { storeLevel: 0, cost: 0, premiumCost: 0 },
-  ItemPurePlutonicRock: { storeLevel: 7, cost: 0, premiumCost: 0 },
+  ItemShinyPotion: { storeLevel: 0, cost: 0, premiumCost: 5 },
+  ItemMortyChip: { storeLevel: 0, cost: 500, premiumCost: 0 },
+  ItemSerum: { storeLevel: 0, cost: 250, premiumCost: 0 },
+  ItemGreatSerum: { storeLevel: 4, cost: 500, premiumCost: 0 },
+  ItemSensationalSerum: { storeLevel: 10, cost: 1000, premiumCost: 0 },
+  ItemPoisonCure: { storeLevel: 0, cost: 500, premiumCost: 0 },
+  ItemParalysisCure: { storeLevel: 0, cost: 500, premiumCost: 0 },
+  ItemPlutonicRock: { storeLevel: 0, cost: 200, premiumCost: 0 },
+  ItemPurePlutonicRock: { storeLevel: 7, cost: 800, premiumCost: 0 },
 };
 const MP_ITEM_LIMIT = 10; // MPItemDefs.kMaxIndividualItemCountInBag (the client refuses an 11th too)
 
@@ -2226,6 +2227,7 @@ export async function avatarBuy(ctx: Ctx): Promise<Response> {
   if (!id) return pmError("PLAYER_AVATAR_ID_INVALID");
   const [cost, currency] = MP_AVATARS[id];
   const owned = await ownedAvatars(ctx.env, user.id, user.avatar_id);
+  if (!owned.includes(id) && cost < 0) return pmError("INVALID_PLAYER_AVATAR");
   if (!owned.includes(id) && cost > 0) {
     const col = currency === "coupons" ? "coupons" : "coins";
     const r = await ctx.env.DB.prepare(`UPDATE users SET ${col} = ${col} - ? WHERE id = ? AND ${col} >= ?`).bind(cost, user.id, cost).run();
