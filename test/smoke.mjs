@@ -249,6 +249,20 @@ sqlite.prepare("DELETE FROM pm_events WHERE user_id = ? AND event = 'challenge_c
   assert.equal(n, 1, "challenge_complete queued once when the target is reached");
 }
 {
+  // Dimensions are all owned; the Anime/Anatomy Park/Froopyland first visit gives an avatar once.
+  const q = await post("/pm/session/dimensions/query", { session_id: sid });
+  assert.equal(q.dimension_7_owned, true);
+  assert.equal((await post("/pm/session/dimensions/check-if-dimension-ftue-rewards-dispensed", { session_id: sid, dimension_id: "6" })).hasFTUERewardsBeenDispensed, false);
+  const d6 = await post("/pm/session/dimensions/dispense-dimension-ftue-rewards", { session_id: sid, dimension_id: "6" });
+  assert.deepEqual(Object.values(d6.rewards).map((r) => r.player_avatar_id), ["AvatarDrXenonBloom"]);
+  assert.equal(Object.values((await post("/pm/session/dimensions/dispense-dimension-ftue-rewards", { session_id: sid, dimension_id: "6" })).rewards).length, 0, "only once");
+  assert.equal((await post("/pm/session/dimensions/check-if-dimension-ftue-rewards-dispensed", { session_id: sid, dimension_id: "6" })).hasFTUERewardsBeenDispensed, true);
+  assert.ok(sqlite.prepare("SELECT 1 FROM pm_owned_avatars WHERE user_id = ? AND avatar_id = 'AvatarDrXenonBloom'").get(cuid));
+  assert.equal((await post("/pm/session/dispense-item", { session_id: sid, item_id: "ItemBattery" })).item_id, "ItemBattery");
+  assert.equal((await post("/pm/session/dispense-item", { session_id: sid, item_id: "ItemBattery" })).error.code, "ITEM_ALREADY_OWNED");
+  assert.equal((await post("/pm/trading/config", { session_id: sid })).premium_trade_cost, 3);
+}
+{
   // Wild spawns come from the dimension's own pool (pocketmortys.net/dimensions).
   const { pickWildMorty, MP_DIMENSIONS } = await import((process.env.WORKER_MODULE ?? "../.test-build/src/index.js").replace(/index\.js$/, "mpDimensions.js"));
   const park = new Set(MP_DIMENSIONS["6"].pools.flat());
@@ -454,7 +468,7 @@ assert.equal((await post("/pm/session/friend/list", { session_id: sid })).friend
   // the free trade closed, so it's cooling down; a premium one costs coupons
   assert.equal((await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 1, is_free_trade: true })).error.code, "FAILED");
   const tr2 = await post("/pm/trading/request-morty", { session_id: sid, player_id: uid, owned_morty_id: "tm-b", requested_morty_id: "MortyDefault", request_variant: 1, is_free_trade: false });
-  assert.equal(tr2.coupons, 5);
+  assert.equal(tr2.coupons, 7); // 10 - the 3-coupon premium trade
   assert.ok(!(await post("/pm/trading/cancel-trade", { session_id: sid, trade_id: tr2.trade.trade_id })).error);
   assert.equal(sqlite.prepare("SELECT locked FROM owned_mortys WHERE id = 'tm-b'").get().locked, 0);
   assert.equal((await post("/pm/trading/cancel-trade-offer", { session_id: sid2, trade_offer_id: "nope" })).error.code, "TRADE_NO_SUCH_OFFER");

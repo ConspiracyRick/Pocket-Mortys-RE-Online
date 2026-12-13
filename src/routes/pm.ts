@@ -1616,8 +1616,9 @@ export async function friendRemove(ctx: Ctx): Promise<Response> {
 // session_id to every call. As the v2.41.0 Swap Shop tutorial says: one free trade "until a trade is completed or
 // canceled, then you'll have to wait 24 hours" (the cooldown starts when the free trade closes; TradeCooldownData
 // counts it used), and paid trades "with a limit of two listed trades" (TRADE_SLOTS = the free one + two). The paid
-// price TRADE_PREMIUM_COST is the port's guess (the original's came from its servers).
-const TRADE_PREMIUM_COST = 5;
+// price is 3 coupons: the original Swap Shop shows "Comprar 3" on both paid slots (trading gameplay video), and
+// Project-Pocket-Mortys/NodeJS serves premium_trade_cost 3, max_trades 3, trade_cooldown_minutes 1440.
+const TRADE_PREMIUM_COST = 3;
 const TRADE_SLOTS = 3;
 const TRADE_FREE_PER_WINDOW = 1;
 const TRADE_COOLDOWN_MINUTES = 24 * 60;
@@ -2562,4 +2563,61 @@ export async function mortySlotsFtue(ctx: Ctx): Promise<Response> {
   const slots = Math.min(MORTY_SLOTS.max_morty_slots, s.morty_slots + MORTY_SLOTS.increment_slot_count);
   await ctx.env.DB.prepare("UPDATE pm_player_slots SET morty_slots = ?, slots_ftue = 1 WHERE user_id = ?").bind(slots, user.id).run();
   return json({ morty_slots: slots });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dimensions. The original sold dimensions 2-7 for coupons (/session/dimensions/buy, PlayerPurchaseDimensionResponse);
+// their prices aren't in the APK or any surviving source, so the port gives every dimension to everyone.
+// The Anime (5), Anatomy Park (6) and Froopyland (7) first-visit tutorials (AnimeFTUEManager etc.) each give an
+// avatar once (Project-Pocket-Mortys/NodeJS: AvatarFrank, AvatarDrXenonBloom, AvatarBethTheDestroyer).
+const DIMENSION_FTUE_AVATARS: Record<string, string> = { "5": "AvatarFrank", "6": "AvatarDrXenonBloom", "7": "AvatarBethTheDestroyer" };
+
+// POST /pm/session/dimensions/query -> PlayerPurchaseDimensionResponse {coupons, dimension_1_owned .. dimension_7_owned}
+export async function dimensionsQuery(ctx: Ctx): Promise<Response> {
+  const { user } = await requireSession(ctx);
+  const out: Record<string, unknown> = { coupons: user.coupons ?? 0 };
+  for (const w of WORLDS) out[`dimension_${w.world_id}_owned`] = true;
+  return json(out);
+}
+
+function dimensionIdOf(b: Record<string, unknown>): string | null {
+  const id = String(b.dimension_id ?? "");
+  return WORLDS.some((w) => w.world_id === id) ? id : null;
+}
+
+// POST /pm/session/dimensions/check-if-dimension-ftue-rewards-dispensed {session_id, dimension_id}
+//   -> PlayerCheckIfFTUERewardsDispensedResponse {hasFTUERewardsBeenDispensed}
+export async function dimensionFtueCheck(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const dim = dimensionIdOf(b);
+  if (!dim) return pmError("FAILED");
+  const row = await ctx.env.DB.prepare("SELECT 1 AS x FROM pm_dimension_ftue WHERE user_id = ? AND dimension_id = ?").bind(user.id, dim).first();
+  return json({ hasFTUERewardsBeenDispensed: !!row });
+}
+
+// POST /pm/session/dimensions/dispense-dimension-ftue-rewards {session_id, dimension_id}
+//   -> PlayerDispenseFTUERewardsResponse {rewards: [{type, id, amount, player_avatar_id}]}; an empty list after the first time.
+export async function dimensionFtueDispense(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const dim = dimensionIdOf(b);
+  if (!dim) return pmError("FAILED");
+  const first = await ctx.env.DB.prepare("INSERT OR IGNORE INTO pm_dimension_ftue (user_id, dimension_id, created_at) VALUES (?, ?, ?)")
+    .bind(user.id, dim, now()).run();
+  const avatar = DIMENSION_FTUE_AVATARS[dim];
+  if (!first.meta.changes || !avatar) return json({ rewards: [] });
+  await ctx.env.DB.prepare("INSERT OR IGNORE INTO pm_owned_avatars (user_id, avatar_id, created_at) VALUES (?, ?, ?)").bind(user.id, avatar, now()).run();
+  return json({ rewards: [{ id: avatar, amount: 1, type: "AVATAR", player_avatar_id: avatar }] });
+}
+
+// POST /pm/session/dispense-item {session_id, item_id} -> PlayerDispenseFTUEItemResponse {item_id}: a tutorial hands out
+// one item, once (eDispenseFTUEItemError ITEM_ALREADY_OWNED afterwards).
+export async function dispenseFtueItem(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const itemId = typeof b.item_id === "string" ? b.item_id : "";
+  if (!/^Item[A-Za-z0-9]+$/.test(itemId)) return pmError("FAILED");
+  const first = await ctx.env.DB.prepare("INSERT OR IGNORE INTO pm_ftue_items (user_id, item_id, created_at) VALUES (?, ?, ?)").bind(user.id, itemId, now()).run();
+  if (!first.meta.changes) return pmError("ITEM_ALREADY_OWNED");
+  await ctx.env.DB.prepare(`INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, 1)
+    ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = quantity + 1`).bind(user.id, itemId).run();
+  return json({ item_id: itemId });
 }
