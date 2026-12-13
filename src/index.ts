@@ -110,6 +110,8 @@ const routes: [string, string, Handler][] = [
   ["POST", "/pm/session/battle/ready", pm.battleReady],
   ["POST", "/pm/session/battle/move", pm.battleMove],
   ["POST", "/pm/session/battle-invite/create", pm.battleInviteCreate],
+  ["POST", "/pm/session/player-avatar/buy", pm.avatarBuy],
+  ["POST", "/pm/session/player-avatar/set-active", pm.avatarSetActive],
   ["POST", "/pm/session/battle-invite/response", pm.battleInviteResponse],
   ["POST", "/pm/session/battle-invite/revoke", pm.battleInviteRevoke],
   ["POST", "/pm/session/battle/events", pm.battleEvents],

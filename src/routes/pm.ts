@@ -12,6 +12,7 @@ import { ApiError, Ctx, Env, User, body, createSession, hashPassword, json, now,
 import { MP_EVOLUTIONS } from "../mpEvolutions.js";
 import { MP_GACHA_ITEMS, MP_MORTYS_BY_DIVISION } from "../mpGacha.js";
 import { AttackEffect, MP_ATTACKS, MP_MORTYS } from "../mpBattleData.js";
+import { MP_AVATARS } from "../mpAvatars.js";
 
 const USERNAME = /^[A-Za-z0-9_\-]{3,20}$/;
 const PING_INTERVAL = 30;   // seconds between client pings
@@ -208,7 +209,7 @@ export async function playerDetails(ctx: Ctx): Promise<Response> {
     active_deck_id: active,
     decks_owned: Math.max(1, deckRows.length),
     morty_slots: 750,
-    owned_avatars: [{ player_avatar_id: user.avatar_id }],
+    owned_avatars: (await ownedAvatars(ctx.env, user.id, user.avatar_id)).map((a) => ({ player_avatar_id: a })),
     tags: [],
     owned_items: await ownedItems(ctx.env, user.id),
     challenge_reward: await anyChallengeClaimable(ctx.env, user.id),
@@ -2199,5 +2200,50 @@ async function pvpMove(ctx: Ctx, user: { id: string }, b: Record<string, unknown
   const ready = forced ? [me, foe].every((s) => !s.mustSwitch || s.pending?.type === "SWITCH") : !!foe.pending;
   if (ready) await pvpResolve(ctx.env, row, st, null);
   else await ctx.env.DB.prepare("UPDATE pm_pvp_battles SET state = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(st), now(), row.id).run();
+  return json({});
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Avatars (MPSalesmanRickCustomizationState). POST /session/player-avatar/buy {session_id, player_avatar_id} ->
+// BuyAvatarResponse {coins, coupons, result: {player_avatar_id}}: pays MP_AVATARS' price, owns it and wears it.
+// /session/player-avatar/set-active {session_id, player_avatar_id}: wears an owned one -> {}.
+
+async function ownedAvatars(env: Env, userId: string, worn: string | null): Promise<string[]> {
+  const rows = (await env.DB.prepare("SELECT avatar_id FROM pm_owned_avatars WHERE user_id = ? ORDER BY created_at").bind(userId).all<{ avatar_id: string }>()).results ?? [];
+  const ids = rows.map((r) => r.avatar_id);
+  if (worn && !ids.includes(worn)) ids.unshift(worn);
+  return ids;
+}
+
+function avatarArg(b: Record<string, unknown>): string | null {
+  const id = typeof b.player_avatar_id === "string" ? b.player_avatar_id : "";
+  return Object.prototype.hasOwnProperty.call(MP_AVATARS, id) ? id : null;
+}
+
+export async function avatarBuy(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const id = avatarArg(b);
+  if (!id) return pmError("PLAYER_AVATAR_ID_INVALID");
+  const [cost, currency] = MP_AVATARS[id];
+  const owned = await ownedAvatars(ctx.env, user.id, user.avatar_id);
+  if (!owned.includes(id) && cost > 0) {
+    const col = currency === "coupons" ? "coupons" : "coins";
+    const r = await ctx.env.DB.prepare(`UPDATE users SET ${col} = ${col} - ? WHERE id = ? AND ${col} >= ?`).bind(cost, user.id, cost).run();
+    if (!r.meta.changes) return pmError(currency === "coupons" ? "INSUFFICIENT_COUPONS" : "INSUFFICIENT_COINS");
+  }
+  await ctx.env.DB.batch([
+    ctx.env.DB.prepare("INSERT OR IGNORE INTO pm_owned_avatars (user_id, avatar_id, created_at) VALUES (?, ?, ?)").bind(user.id, id, now()),
+    ctx.env.DB.prepare("UPDATE users SET avatar_id = ? WHERE id = ?").bind(id, user.id),
+  ]);
+  const u = await ctx.env.DB.prepare("SELECT coins, coupons FROM users WHERE id = ?").bind(user.id).first<{ coins: number; coupons: number }>();
+  return json({ coins: u?.coins ?? 0, coupons: u?.coupons ?? 0, result: { player_avatar_id: id } });
+}
+
+export async function avatarSetActive(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const id = avatarArg(b);
+  if (!id) return pmError("PLAYER_AVATAR_ID_INVALID");
+  if (!(await ownedAvatars(ctx.env, user.id, user.avatar_id)).includes(id)) return pmError("PLAYER_AVATAR_NOT_OWNED");
+  await ctx.env.DB.prepare("UPDATE users SET avatar_id = ? WHERE id = ?").bind(id, user.id).run();
   return json({});
 }

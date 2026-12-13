@@ -572,6 +572,22 @@ assert.equal((await post("/pm/session/player-details", { session_id: sid })).own
   sqlite.prepare("DELETE FROM owned_mortys WHERE id IN ('pvp-m1', 'pvp-m2', 'pvp-m3')").run();
   sqlite.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND is_active = 1").run(deck1, cuid);
 }
+// avatars: buying owns and wears one (free in v2.41.0's data); set-active needs it owned
+{
+  assert.equal((await post("/pm/session/player-avatar/buy", { session_id: sid, player_avatar_id: "Nope" })).error.code, "PLAYER_AVATAR_ID_INVALID");
+  assert.equal((await post("/pm/session/player-avatar/set-active", { session_id: sid, player_avatar_id: "AvatarScroogeRick" })).error.code, "PLAYER_AVATAR_NOT_OWNED");
+  const bought = await post("/pm/session/player-avatar/buy", { session_id: sid, player_avatar_id: "AvatarScroogeRick" });
+  assert.equal(bought.result.player_avatar_id, "AvatarScroogeRick"); assert.equal(typeof bought.coins, "number");
+  let pd = await post("/pm/session/player-details", { session_id: sid });
+  assert.equal(pd.player_avatar_id, "AvatarScroogeRick");
+  assert.ok(Object.values(pd.owned_avatars).some((a) => a.player_avatar_id === "AvatarScroogeRick"));
+  const before = Object.values(pd.owned_avatars).find((a) => a.player_avatar_id !== "AvatarScroogeRick");
+  if (before) {
+    assert.ok(!(await post("/pm/session/player-avatar/set-active", { session_id: sid, player_avatar_id: before.player_avatar_id })).error);
+    pd = await post("/pm/session/player-details", { session_id: sid });
+    assert.equal(pd.player_avatar_id, before.player_avatar_id);
+  }
+}
 step("original protocol: register, login -> session_start (7 worlds), ping, state, details, join-room (sees others), positions + room users, wild Mortys, bots, emotes, friends, trading, link, heal, buy-item, use-item, shiny potion");
 
 assert.equal((await get("/nope")).status, 404);
