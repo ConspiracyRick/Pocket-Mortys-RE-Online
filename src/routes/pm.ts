@@ -1071,13 +1071,70 @@ type BMorty = {
   id: string; morty_id: string; level: number; xp: number; hp: number; max: number; atk: number; def: number; spd: number;
   attacks: { attack_id: string; pp: number; pp_stat: number }[]; poisoned: boolean; paralysed: boolean;
   stages: Record<string, number>; variant: number; owned: boolean;
+  ivs?: MortyStatBlock; evs?: MortyStatBlock;
 };
+type MortyStatBlock = { hp: number; atk: number; def: number; spd: number };
 type BState = { player: BMorty[]; pActive: number; enemy: BMorty[]; eActive: number; turn: number; wildId: string | null; over: boolean };
 
-const STAT_KEYS = ["Attack", "Defence", "Speed", "Accuracy", "Evasion"];
+// The stat names the attack data uses (MortyDefs.ApplyStatModifier); "Crit" stages add 10% crit chance each.
+const STAT_KEYS = ["Attack", "Defence", "Speed", "Accuracy", "Evade", "Crit"];
 
-function statFor(base: number, level: number, hp: boolean): number {
-  return Math.floor((base * 2 * level) / 100) + (hp ? level + 10 : 5);
+// MortyData.SetLevel (RVA 0x1670..): HP = level*(base+IV+floor(sqrt(EV)/4)+50)/50 + 10, the rest
+// level*(base+IV+floor(sqrt(EV)/4))/50 + 5, in integer maths. Multiplayer Mortys start with 0 EVs.
+function statFor(base: number, level: number, hp: boolean, iv = 0, ev = 0): number {
+  const evBonus = Math.floor(Math.sqrt(Math.max(0, ev)) * 0.25);
+  return hp ? Math.floor((level * (iv + base + evBonus + 50)) / 50) + 10 : Math.floor((level * (base + iv + evBonus)) / 50) + 5;
+}
+
+// MortyData.GenerateIVs: attack, defence and speed 0..16 at random, HP their average (truncated); MortyDefault 16s.
+// A Morty stored before the port kept IVs gets stable ones from its id.
+function ivsFor(mortyId: string, ownedId: string, data: Record<string, any>): MortyStatBlock {
+  const v = data.ivs;
+  if (v && typeof v === "object" && ["hp", "atk", "def", "spd"].every((k) => typeof v[k] === "number")) return { hp: v.hp, atk: v.atk, def: v.def, spd: v.spd };
+  if (mortyId === "MortyDefault") return { hp: 16, atk: 16, def: 16, spd: 16 };
+  let h = 2166136261;
+  for (let i = 0; i < ownedId.length; i++) h = Math.imul(h ^ ownedId.charCodeAt(i), 16777619) >>> 0;
+  const atk = h % 17, def = Math.floor(h / 17) % 17, spd = Math.floor(h / 289) % 17;
+  return { hp: Math.floor((atk + def + spd) / 3), atk, def, spd };
+}
+
+function evsFor(data: Record<string, any>): MortyStatBlock {
+  const v = data.evs ?? {};
+  const n = (x: unknown) => (typeof x === "number" && x > 0 ? Math.min(x, 0x10000) : 0);
+  return { hp: n(v.hp), atk: n(v.atk), def: n(v.def), spd: n(v.spd) };
+}
+
+// Recomputes a battle Morty's stats for its level; HP keeps the same missing amount (MortyDefs.IncrementLevel).
+function restat(m: BMorty): void {
+  const base = MP_MORTYS[m.morty_id];
+  if (!base) return;
+  const iv = m.ivs ?? { hp: 0, atk: 0, def: 0, spd: 0 }, ev = m.evs ?? { hp: 0, atk: 0, def: 0, spd: 0 };
+  const nm = statFor(base[0], m.level, true, iv.hp, ev.hp);
+  if (m.hp > 0) m.hp = Math.max(1, m.hp + nm - m.max);
+  m.max = nm;
+  m.atk = statFor(base[1], m.level, false, iv.atk, ev.atk);
+  m.def = statFor(base[2], m.level, false, iv.def, ev.def);
+  m.spd = statFor(base[3], m.level, false, iv.spd, ev.spd);
+}
+
+// MortyData.ApplyEVs: the defeated Morty's base stats, each EV capped at 0x10000.
+function gainEvs(m: BMorty, defeatedId: string): void {
+  const b = MP_MORTYS[defeatedId];
+  if (!b) return;
+  const e = m.evs ?? { hp: 0, atk: 0, def: 0, spd: 0 };
+  m.evs = { hp: Math.min(e.hp + b[0], 0x10000), atk: Math.min(e.atk + b[1], 0x10000), def: Math.min(e.def + b[2], 0x10000), spd: Math.min(e.spd + b[3], 0x10000) };
+}
+
+// MortyDefs.GetXPEarned: base XP x level / 7, x1.5 from trainers (not wild), scaled by
+// max(1 - 0.25 x (attacker level - defeated level), 0.2), which has no upper cap.
+function xpEarned(att: BMorty, foe: BMorty, wild: boolean): number {
+  const levelFactor = Math.max((att.level - foe.level) * -0.25 + 1, 0.2);
+  return Math.floor((wild ? 1 : 1.5) * (MP_MORTYS[foe.morty_id]?.[5] ?? 50) * foe.level / 7 * levelFactor);
+}
+
+// Levels a Morty up while its XP reaches level^3, recomputing stats each time.
+function levelUp(m: BMorty): void {
+  while (m.level < 100 && m.xp >= m.level * m.level * m.level) { m.level++; restat(m); }
 }
 
 // The last four attacks a Morty has learned by its level.
@@ -1088,7 +1145,8 @@ function learnedAttacks(mortyId: string, level: number): string[] {
 
 function battleMorty(id: string, mortyId: string, level: number, xp: number, data: Record<string, any>, owned: boolean): BMorty {
   const base = MP_MORTYS[mortyId] ?? [45, 45, 45, 45, "", 50, []];
-  const max = typeof data.hp_stat === "number" ? data.hp_stat : statFor(base[0], level, true);
+  const ivs = ivsFor(mortyId, id, data), evs = evsFor(data);
+  const max = statFor(base[0], level, true, ivs.hp, evs.hp);
   let attacks: BMorty["attacks"] = [];
   if (Array.isArray(data.owned_attacks) && data.owned_attacks.length) {
     attacks = data.owned_attacks.filter((a: any) => a && MP_ATTACKS[a.attack_id]).map((a: any) => {
@@ -1100,10 +1158,10 @@ function battleMorty(id: string, mortyId: string, level: number, xp: number, dat
   if (!attacks.length) attacks = [{ attack_id: "AttackStruggle", pp: -1, pp_stat: -1 }];
   return {
     id, morty_id: mortyId, level, xp, hp: typeof data.hp === "number" ? Math.min(data.hp, max) : max, max,
-    atk: typeof data.attack_stat === "number" ? data.attack_stat : statFor(base[1], level, false),
-    def: typeof data.defence_stat === "number" ? data.defence_stat : statFor(base[2], level, false),
-    spd: typeof data.speed_stat === "number" ? data.speed_stat : statFor(base[3], level, false),
-    attacks, poisoned: !!data.is_poisoned, paralysed: !!data.is_paralysed, stages: {}, variant: typeof data.variant === "number" ? data.variant : 0, owned,
+    atk: statFor(base[1], level, false, ivs.atk, evs.atk),
+    def: statFor(base[2], level, false, ivs.def, evs.def),
+    spd: statFor(base[3], level, false, ivs.spd, evs.spd),
+    attacks, poisoned: !!data.is_poisoned, paralysed: !!data.is_paralysed, stages: {}, variant: typeof data.variant === "number" ? data.variant : 0, owned, ivs, evs,
   };
 }
 
@@ -1116,55 +1174,80 @@ function bMortyDict(m: BMorty): Record<string, unknown> {
   };
 }
 
+// MortyDefs.GetBasicStatStepValue: stage +n = (n+4)/4, -n = 4/(n+4), clamped to +-6.
 function stageMul(stage: number): number {
-  return stage >= 0 ? (2 + stage) / 2 : 2 / (2 - stage);
+  const st = Math.max(-6, Math.min(6, Math.trunc(stage)));
+  return st >= 0 ? (st + 4) * 0.25 : 4 / (-st + 4);
+}
+
+// MortyDefs.GetAccuracyAndEvadeStepValue on (accuracy stage - evade stage).
+function accuracyMul(step: number): number {
+  const s = Math.trunc(step);
+  if (s < -6) return 15 / 21;
+  if (s > 6) return 21 / 15;
+  return s >= 0 ? (s + 15) / 15 : 15 / (-s + 15);
+}
+
+// MortyDefs.ApplyDamage (without the campaign's badge boosts): a crit counts the attacker 1.75 levels higher; a
+// lower-level attacker gets diff/(diff+0.5) levels back; 0.85..1 roll; at least 1.
+function hitDamage(att: BMorty, def: BMorty, power: number, elMod: number, crit: boolean, rnd: () => number): number {
+  let level = att.level * (crit ? 1.75 : 1);
+  if (level < def.level) { const diff = def.level - level; level += diff / (diff + 0.5); }
+  const ratio = att.atk / Math.max(1, def.def);
+  const roll = 0.85 + rnd() * 0.15;
+  const step = stageMul(att.stages.Attack ?? 0) / stageMul(def.stages.Defence ?? 0);
+  const raw = elMod * roll * ((ratio * 0.5 + 1) * ((level * 2 + 10) / 250) * step * power + 2);
+  const dmg = Math.trunc(raw);
+  return dmg < 2 ? 1 : dmg;
 }
 
 function elementMod(attack: string, defender: string): number {
   const beats: Record<string, string> = { Rock: "Scissors", Scissors: "Paper", Paper: "Rock" };
   if (!attack || !defender) return 1;
-  if (beats[attack] === defender) return 1.5;
-  if (beats[defender] === attack) return 0.67;
+  if (beats[attack] === defender) return 1.75;
+  if (beats[defender] === attack) return 0.75;
   return 1;
 }
 
-// One attack, as an MPBattleActAttackData dict; changes the Mortys in place.
+// One attack, as an MPBattleActAttackData dict; changes the Mortys in place. Follows the campaign's battle code
+// (BattleUI.ApplyAllAttackEffects): each effect rolls accuracy x the accuracy-vs-evade step (a self buff just its
+// accuracy; no accuracy = always); a miss stops the chain unless the effect continues on a miss, and so does a KO.
+// Crit chance is 10% per crit stage (from 1); stat effects apply their power as given (debuffs are negative).
 function doAttack(att: BMorty, def: BMorty, attackId: string, attackerId: string, defenderId: string, rnd: () => number): Record<string, unknown> {
   const info = MP_ATTACKS[attackId] ?? MP_ATTACKS.AttackStruggle;
   const slot = att.attacks.find((a) => a.attack_id === attackId);
   if (slot && slot.pp > 0) slot.pp--;
   const elMod = elementMod(info[0], MP_MORTYS[def.morty_id]?.[4] ?? "");
   const effects: Record<string, unknown>[] = [];
-  let missed = false;
+  let stopped = false;
   for (const e of info[2] as AttackEffect[]) {
     const toSelf = !!(e.to_self ?? e.toself);
     const target = toSelf ? att : def;
-    const acc = typeof e.accuracy === "number" ? e.accuracy : 1;
-    const accurate = !missed && rnd() < acc * stageMul(att.stages.Accuracy ?? 0) / stageMul(target === def ? def.stages.Evasion ?? 0 : 0);
-    if (!accurate && !toSelf && !e.continue_on_miss) missed = true;
+    const acc = typeof e.accuracy === "number" ? e.accuracy : -1;
+    let chance = accuracyMul((att.stages.Accuracy ?? 0) - (target.stages.Evade ?? 0)) * acc;
+    if (toSelf && e.type === "Stat") chance = acc;
+    const accurate = !stopped && (acc === -1 || rnd() < chance);
     const fx: Record<string, unknown> = { type: e.type.toUpperCase(), to_self: toSelf, is_accurate: accurate, is_critical: false, damage: 0, amount: 0 };
+    if (!stopped && !accurate && !e.continue_on_miss) stopped = true;
     if (accurate && target.hp > 0) {
       if (e.type === "Hit" || e.type === "Absorb") {
-        const crit = rnd() < 1 / 16;
-        const a = att.atk * stageMul(att.stages.Attack ?? 0);
-        const d = target.def * stageMul(target.stages.Defence ?? 0);
-        let dmg = Math.floor((((2 * att.level) / 5 + 2) * (e.power ?? 40) * a / Math.max(1, d)) / 50 + 2);
-        dmg = Math.max(1, Math.floor(dmg * (toSelf ? 1 : elMod) * (crit ? 1.5 : 1) * (0.85 + rnd() * 0.15)));
-        dmg = Math.min(dmg, target.hp);
+        const crit = target !== att && rnd() < 0.1 * (1 + (att.stages.Crit ?? 0));
+        const dmg = Math.min(hitDamage(att, target, e.power ?? 40, toSelf ? elementMod(info[0], MP_MORTYS[att.morty_id]?.[4] ?? "") : elMod, crit, rnd), target.hp);
         target.hp -= dmg;
         fx.is_critical = crit;
         fx.damage = dmg;
-        if (e.type === "Absorb") att.hp = Math.min(att.max, att.hp + Math.ceil(dmg * (e.percent ?? 0.5)));
+        if (e.type === "Absorb" && dmg > 0) att.hp = Math.min(att.max, att.hp + Math.trunc((e.percent ?? 0) * dmg));
       } else if (e.type === "Stat" && e.stat && STAT_KEYS.includes(e.stat)) {
-        const amt = (e.power ?? e.amount ?? 1) * (toSelf ? 1 : -1);
-        target.stages[e.stat] = Math.max(-6, Math.min(6, (target.stages[e.stat] ?? 0) + amt));
+        const amt = e.power ?? e.amount ?? 0;
+        target.stages[e.stat] = Math.max(e.stat === "Crit" ? -1.5 : -6, (target.stages[e.stat] ?? 0) + amt);
         fx.stat = e.stat;
         fx.amount = amt;
       } else if (e.type === "Poison") {
-        if (!target.poisoned && rnd() < (e.chance ?? 1)) target.poisoned = true; else fx.is_accurate = false;
+        if (!target.poisoned) target.poisoned = true;
       } else if (e.type === "Paralyse") {
-        if (!target.paralysed && rnd() < (e.chance ?? 1)) target.paralysed = true; else fx.is_accurate = false;
+        if (!target.paralysed) target.paralysed = true;
       }
+      if (target.hp <= 0) stopped = true;
     }
     fx.attacker_morty_datas = [bMortyDict(att)];
     fx.defender_morty_datas = [bMortyDict(def)];
@@ -1290,6 +1373,7 @@ async function persistBattleMortys(env: Env, userId: string, list: BMorty[]): Pr
     if (!row) continue;
     const d = safeJson(row.data);
     Object.assign(d, { hp: m.hp, hp_stat: m.max, attack_stat: m.atk, defence_stat: m.def, speed_stat: m.spd, is_poisoned: m.poisoned, is_paralysed: m.paralysed,
+      ...(m.ivs ? { ivs: m.ivs } : {}), ...(m.evs ? { evs: m.evs } : {}),
       owned_attacks: m.attacks.map((a, i) => ({ attack_id: a.attack_id, pp: a.pp, pp_stat: a.pp_stat, position: i })) });
     stmts.push(env.DB.prepare("UPDATE owned_mortys SET level = ?, xp = ?, data = ? WHERE id = ? AND user_id = ?").bind(m.level, m.xp, JSON.stringify(d), m.id, userId));
   }
@@ -1336,13 +1420,13 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     // Struggle is the move when every attack is out of PP.
     const struggle = moveId === "AttackStruggle" && me.attacks.every((a) => a.pp === 0);
     if (!struggle && (!slot || slot.pp === 0)) return pmError("MOVE_ID_ATTACK_INVALID");
-    const meFirst = me.spd * stageMul(me.stages.Speed ?? 0) * (me.paralysed ? 0.5 : 1) >= foe.spd * stageMul(foe.stages.Speed ?? 0) * (foe.paralysed ? 0.5 : 1);
+    const meFirst = Math.trunc(me.spd * stageMul(me.stages.Speed ?? 0)) >= Math.trunc(foe.spd * stageMul(foe.stages.Speed ?? 0));
     const order: [BMorty, BMorty, string, string, string][] = meFirst
       ? [[me, foe, moveId, user.id, enemyId], [foe, me, pickEnemyAttack(foe, rnd), enemyId, user.id]]
       : [[foe, me, pickEnemyAttack(foe, rnd), enemyId, user.id], [me, foe, moveId, user.id, enemyId]];
     for (const [att, def, atk, aId, dId] of order) {
       if (att.hp <= 0 || def.hp <= 0) continue;
-      if (att.paralysed && rnd() < 0.25) {
+      if (att.paralysed && rnd() < 0.2) {
         acts.push({ type: "PARALYSED", attack_id: atk, attacker_player_id: aId, defender_player_id: dId, attacker_morty_datas: [bMortyDict(att)], defender_morty_datas: [bMortyDict(def)] });
         continue;
       }
@@ -1395,7 +1479,7 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
       caught = foe;
     } else if (foe.hp > 0 && me.hp > 0) {
       // Using an item takes the turn; the foe attacks.
-      if (foe.paralysed && rnd() < 0.25) acts.push({ type: "PARALYSED", attack_id: "", attacker_player_id: enemyId, defender_player_id: user.id, attacker_morty_datas: [bMortyDict(foe)], defender_morty_datas: [bMortyDict(me)] });
+      if (foe.paralysed && rnd() < 0.2) acts.push({ type: "PARALYSED", attack_id: "", attacker_player_id: enemyId, defender_player_id: user.id, attacker_morty_datas: [bMortyDict(foe)], defender_morty_datas: [bMortyDict(me)] });
       else acts.push(doAttack(foe, me, pickEnemyAttack(foe, rnd), enemyId, user.id, rnd));
     }
   } else {
@@ -1404,7 +1488,7 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   // Poison at the end of the turn.
   for (const [m, aId, dId] of [[me, user.id, enemyId], [foe, enemyId, user.id]] as [BMorty, string, string][]) {
     if (outcome === "RUN" || outcome === "CAUGHT" || !m.poisoned || m.hp <= 0) continue;
-    m.hp = Math.max(0, m.hp - Math.max(1, Math.floor(m.max / 8)));
+    m.hp = Math.max(0, m.hp - Math.max(1, Math.trunc(m.max / 10)));
     acts.push({ type: "POISONED", attacker_player_id: aId, defender_player_id: dId, attacker_morty_datas: [bMortyDict(m)], defender_morty_datas: [] });
   }
   const playerData: Record<string, unknown> = {};
@@ -1412,7 +1496,8 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   if (caught) {
     // The caught Morty joins the player's collection (not the deck) with its battle HP and attacks.
     const id = crypto.randomUUID();
-    const d = { ...bMortyDict(caught), evolution_points: 0 } as Record<string, unknown>;
+    // It keeps the IVs it fought with; caught Mortys start with no EVs.
+    const d = { ...bMortyDict(caught), evolution_points: 0, ivs: caught.ivs, evs: { hp: 0, atk: 0, def: 0, spd: 0 } } as Record<string, unknown>;
     delete d.owned_morty_id; delete d.morty_id; delete d.level; delete d.xp;
     await ctx.env.DB.prepare("INSERT INTO owned_mortys (id, user_id, morty_id, level, xp, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
       .bind(id, user.id, caught.morty_id, caught.level, caught.level ** 3, JSON.stringify(d), now()).run();
@@ -1426,21 +1511,11 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     const nextFoe = st.enemy.findIndex((m) => m.hp > 0);
     if (foe.hp <= 0) {
       outcome = nextFoe < 0 ? "WIN" : "CONTINUE";
-      const xp = Math.floor(((MP_MORTYS[foe.morty_id]?.[5] ?? 50) * foe.level) / 7) * (bt.type === "PvB" ? 1.5 : 1) | 0;
+      const xp = xpEarned(me, foe, bt.type !== "PvB");
       me.xp += xp;
       const levelAtStart = me.level;
-      while (me.level < 100 && me.xp >= me.level * me.level * me.level) {
-        me.level++;
-        const base = MP_MORTYS[me.morty_id];
-        if (base) {
-          const nm = statFor(base[0], me.level, true);
-          me.hp += nm - me.max;
-          me.max = nm;
-          me.atk = statFor(base[1], me.level, false);
-          me.def = statFor(base[2], me.level, false);
-          me.spd = statFor(base[3], me.level, false);
-        }
-      }
+      gainEvs(me, foe.morty_id);
+      levelUp(me);
       const lvBefore = levelForXp((await ctx.env.DB.prepare("SELECT mp_xp FROM users WHERE id = ?").bind(user.id).first<{ mp_xp: number }>())?.mp_xp ?? 0).level;
       await ctx.env.DB.prepare("UPDATE users SET mp_xp = mp_xp + ? WHERE id = ?").bind(xp, user.id).run();
       await challengeProgress(ctx.env, user.id, "MortyLevelUp", me.level - levelAtStart);
@@ -2059,21 +2134,11 @@ async function loadPvp(env: Env, userId: string, battleId?: unknown): Promise<{ 
 
 // Gives a KO's XP to the winner's active Morty and the player (as the trainer battles do); returns the xp_datas entry.
 async function koXp(env: Env, userId: string, me: BMorty, foe: BMorty, mult: number): Promise<Record<string, unknown>> {
-  const xp = Math.floor(Math.floor(((MP_MORTYS[foe.morty_id]?.[5] ?? 50) * foe.level) / 7) * mult);
+  const xp = xpEarned(me, foe, mult === 1);
   me.xp += xp;
   const levelAtStart = me.level;
-  while (me.level < 100 && me.xp >= me.level * me.level * me.level) {
-    me.level++;
-    const base = MP_MORTYS[me.morty_id];
-    if (base) {
-      const nm = statFor(base[0], me.level, true);
-      me.hp += nm - me.max;
-      me.max = nm;
-      me.atk = statFor(base[1], me.level, false);
-      me.def = statFor(base[2], me.level, false);
-      me.spd = statFor(base[3], me.level, false);
-    }
-  }
+  gainEvs(me, foe.morty_id);
+  levelUp(me);
   const before = levelForXp((await env.DB.prepare("SELECT mp_xp FROM users WHERE id = ?").bind(userId).first<{ mp_xp: number }>())?.mp_xp ?? 0).level;
   await env.DB.prepare("UPDATE users SET mp_xp = mp_xp + ? WHERE id = ?").bind(xp, userId).run();
   await challengeProgress(env, userId, "MortyLevelUp", me.level - levelAtStart);
@@ -2111,7 +2176,7 @@ async function pvpResolve(env: Env, row: PvpRow, st: PvpState, forfeit: string |
       s.pending = null;
     }
     if (!forced) {
-      const speed = (m: BMorty) => m.spd * stageMul(m.stages.Speed ?? 0) * (m.paralysed ? 0.5 : 1);
+      const speed = (m: BMorty) => Math.trunc(m.spd * stageMul(m.stages.Speed ?? 0));
       const order = [a, b].filter((u) => st.sides[u].pending?.type === "ATTACK")
         .sort((x, y) => speed(act(y)) - speed(act(x)) || (rnd() < 0.5 ? -1 : 1));
       for (const u of order) {
@@ -2119,7 +2184,7 @@ async function pvpResolve(env: Env, row: PvpRow, st: PvpState, forfeit: string |
         const atk = st.sides[u].pending!.move_id;
         st.sides[u].pending = null;
         if (att.hp <= 0 || def.hp <= 0) continue;
-        if (att.paralysed && rnd() < 0.25) {
+        if (att.paralysed && rnd() < 0.2) {
           acts.push({ type: "PARALYSED", attack_id: atk, attacker_player_id: u, defender_player_id: other(u), attacker_morty_datas: [bMortyDict(att)], defender_morty_datas: [bMortyDict(def)] });
           continue;
         }
@@ -2128,7 +2193,7 @@ async function pvpResolve(env: Env, row: PvpRow, st: PvpState, forfeit: string |
       for (const u of [a, b]) {
         const m = act(u);
         if (!m.poisoned || m.hp <= 0) continue;
-        m.hp = Math.max(0, m.hp - Math.max(1, Math.floor(m.max / 8)));
+        m.hp = Math.max(0, m.hp - Math.max(1, Math.trunc(m.max / 10)));
         acts.push({ type: "POISONED", attacker_player_id: u, defender_player_id: other(u), attacker_morty_datas: [bMortyDict(m)], defender_morty_datas: [] });
       }
       // KOs: the other side's active Morty gets the XP; a side with Mortys left has to switch, one without loses.
@@ -2621,3 +2686,6 @@ export async function dispenseFtueItem(ctx: Ctx): Promise<Response> {
     ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = quantity + 1`).bind(user.id, itemId).run();
   return json({ item_id: itemId });
 }
+
+// For the tests: the battle maths.
+export const __battleMath = { statFor, xpEarned, stageMul, doAttack, battleMorty, elementMod };

@@ -249,6 +249,24 @@ sqlite.prepare("DELETE FROM pm_events WHERE user_id = ? AND event = 'challenge_c
   assert.equal(n, 1, "challenge_complete queued once when the target is reached");
 }
 {
+  // Battle maths follow the campaign code (MortyData.SetLevel, MortyDefs.ApplyDamage / GetXPEarned).
+  const { __battleMath: M } = await import((process.env.WORKER_MODULE ?? "../.test-build/src/index.js").replace(/index\.js$/, "routes/pm.js"));
+  // pocketmortys.net: Morty (45/45/45/40) at level 100 with 16 IVs: 232/127/127/117, with max EVs 358/253/253/243.
+  assert.deepEqual([M.statFor(45, 100, true, 16, 0), M.statFor(45, 100, false, 16, 0), M.statFor(40, 100, false, 16, 0)], [232, 127, 117]);
+  assert.deepEqual([M.statFor(45, 100, true, 16, 65535), M.statFor(45, 100, false, 16, 65535), M.statFor(40, 100, false, 16, 65535)], [358, 253, 243]);
+  assert.equal(M.stageMul(1), 1.25); assert.equal(M.stageMul(-2), 4 / 6);
+  assert.deepEqual([M.elementMod("Rock", "Scissors"), M.elementMod("Rock", "Paper")], [1.75, 0.75]);
+  const a = M.battleMorty("t-a", "MortyScruffy", 10, 1000, {}, false), d = M.battleMorty("t-d", "MortyOld", 10, 1000, {}, false);
+  // xp: base 43 x 10 / 7 = 61 from a wild Morty of the same level, x1.5 from a trainer, more when out-levelled.
+  assert.equal(M.xpEarned(a, d, true), 61); assert.equal(M.xpEarned(a, d, false), 92);
+  assert.equal(M.xpEarned({ ...a, level: 30 }, d, true), 12, "20% floor when far stronger");
+  // Sneer (Attack -1) lowers the target's attack; Evade moves count.
+  M.doAttack(a, d, "AttackSneer", "p1", "p2", () => 0);
+  assert.equal(d.stages.Attack, -1, "a debuff lowers the target");
+  M.doAttack(a, a, "AttackStrengthen", "p1", "p1", () => 0);
+  assert.equal(a.stages.Evade, 1, "Evade stages apply");
+}
+{
   // Dimensions are all owned; the Anime/Anatomy Park/Froopyland first visit gives an avatar once.
   const q = await post("/pm/session/dimensions/query", { session_id: sid });
   assert.equal(q.dimension_7_owned, true);
