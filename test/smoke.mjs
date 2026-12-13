@@ -231,6 +231,17 @@ const cc = Object.values(chl).find((c) => c && c.challenge_id === "ChallengeCraf
 assert.deepEqual([cc.progress, cc.target, cc.tag, cc.cooldown_expires, cc.is_daily], [1, 2, "Craft", 0, 1]);
 assert.equal((await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: "ChallengeCraft" })).error.code, "FAILED");
 sqlite.prepare("UPDATE pm_challenges SET progress = 2 WHERE user_id = ? AND challenge_id = 'ChallengeCraft'").run(cuid);
+// (reaching a target queues challenge_complete for the client)
+sqlite.prepare("DELETE FROM pm_challenges WHERE user_id = ? AND challenge_id = 'ChallengeWildMorty'").run(cuid);
+sqlite.prepare("INSERT INTO pm_challenges (user_id, challenge_id, progress, cooldown_until) VALUES (?, 'ChallengeWildMorty', 4, 0)").run(cuid);
+sqlite.prepare("DELETE FROM pm_events WHERE user_id = ? AND event = 'challenge_complete'").run(cuid);
+{
+  const { challengeProgress } = await import((process.env.WORKER_MODULE ?? "../.test-build/src/index.js").replace(/index\.js$/, "routes/pm.js"));
+  await challengeProgress(env, cuid, "WildMorty", 1);
+  await challengeProgress(env, cuid, "WildMorty", 1);
+  const n = sqlite.prepare("SELECT COUNT(*) AS n FROM pm_events WHERE user_id = ? AND event = 'challenge_complete'").get(cuid).n;
+  assert.equal(n, 1, "challenge_complete queued once when the target is reached");
+}
 assert.equal((await post("/pm/session/player-details", { session_id: sid })).challenge_reward, true);
 const ccl = await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: "ChallengeCraft" });
 assert.deepEqual([ccl.reward.type, ccl.reward.item_id, ccl.reward.amount_received], ["ITEM", "ItemSerum", 1]);

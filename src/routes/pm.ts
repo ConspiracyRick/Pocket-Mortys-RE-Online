@@ -1841,14 +1841,27 @@ const MP_CHALLENGES: Record<string, ChallengeDef> = {
 };
 
 // Counts n towards every open challenge with this tag (capped at its target; claimed ones wait for their cooldown).
-async function challengeProgress(env: Env, userId: string, tag: string, n = 1): Promise<void> {
+export async function challengeProgress(env: Env, userId: string, tag: string, n = 1): Promise<void> {
   if (n <= 0) return;
   const t = now();
-  const stmts = Object.entries(MP_CHALLENGES).filter(([, c]) => c.tag === tag).map(([id, c]) =>
+  const defs = Object.entries(MP_CHALLENGES).filter(([, c]) => c.tag === tag);
+  if (!defs.length) return;
+  const before = (await env.DB.prepare(`SELECT challenge_id, progress, cooldown_until FROM pm_challenges WHERE user_id = ? AND challenge_id IN (${defs.map(() => "?").join(",")})`)
+    .bind(userId, ...defs.map(([id]) => id)).all<{ challenge_id: string; progress: number; cooldown_until: number }>()).results ?? [];
+  const prev = new Map(before.map((r) => [r.challenge_id, r]));
+  // Reaching a target tells the client (NetworkPlayerAPI's challenge_complete event).
+  const completes = defs.some(([id, c]) => {
+    const r = prev.get(id);
+    if (r && r.cooldown_until > t) return false;
+    const was = r?.progress ?? 0;
+    return was < c.target && was + n >= c.target;
+  });
+  const stmts = defs.map(([id, c]) =>
     env.DB.prepare(`INSERT INTO pm_challenges (user_id, challenge_id, progress, cooldown_until) VALUES (?, ?, MIN(?, ?), 0)
       ON CONFLICT (user_id, challenge_id) DO UPDATE SET progress = CASE WHEN cooldown_until > ? THEN progress ELSE MIN(?, progress + ?) END`)
       .bind(userId, id, n, c.target, t, c.target, n));
-  if (stmts.length) await env.DB.batch(stmts);
+  await env.DB.batch(stmts);
+  if (completes) await queueEvent(env, userId, "challenge_complete", {});
 }
 
 async function challengeDicts(env: Env, userId: string): Promise<Record<string, unknown>[]> {
