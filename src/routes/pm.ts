@@ -2298,8 +2298,10 @@ function weekStartOf(eventId: string): number | null {
   return m ? Number(m[1]) * 86400 : null;
 }
 
+// MPArenaModeRewardsData.Parse reads rewards_name and (for items) sort_order from each bracket row.
 function bracketsFor(rank: number | null) {
-  return ARENA_REWARD_BRACKETS.filter((r) => rank === null || (rank >= r.bracket_start && rank <= r.bracket_end));
+  return ARENA_REWARD_BRACKETS.map((r, i) => ({ ...r, rewards_name: "REWARDS_LIVE_1", sort_order: i }))
+    .filter((r) => rank === null || (rank >= r.bracket_start && rank <= r.bracket_end));
 }
 
 async function arenaRank(env: Env, eventId: string, userId: string): Promise<number | null> {
