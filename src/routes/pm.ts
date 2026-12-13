@@ -489,6 +489,41 @@ async function ownedItems(env: Env, userId: string): Promise<{ item_id: string; 
   return rows.results ?? [];
 }
 
+// POST /pm/session/owned_morties/learn_attacks {session_id, owned_morties: [{owned_morty_id, attack_ids}],
+// morty_labs} -> PlayerEditAttacksResponse {coupons, owned_morties}. Sets each Morty's attacks (by slot, 1-4 different
+// ones it has reached the level for); attacks it already knew keep their PP, new ones start full. The Morty Lab is
+// free in v2.41.0 (no coupon cost). Errors from eEditAttacksError: OWNED_MORTIES_INVALID, MORTY_LABS_INVALID.
+export async function learnAttacks(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const list: any[] = Array.isArray(b.owned_morties) ? b.owned_morties : [];
+  if (!list.length || list.length > 6) return pmError("OWNED_MORTIES_INVALID");
+  const out: Record<string, unknown>[] = [];
+  const stmts: ReturnType<Env["DB"]["prepare"]>[] = [];
+  for (const e of list) {
+    const id = e && typeof e.owned_morty_id === "string" ? e.owned_morty_id : "";
+    const ids: unknown[] = e && Array.isArray(e.attack_ids) ? e.attack_ids : [];
+    const m = await ctx.env.DB.prepare("SELECT id, morty_id, level, xp, data, locked, mp_locked FROM owned_mortys WHERE id = ? AND user_id = ?")
+      .bind(id, user.id).first<OwnedMortyRow>();
+    if (!m) return pmError("OWNED_MORTIES_INVALID");
+    const learnable = new Set((MP_MORTYS[m.morty_id]?.[6] ?? []).filter(([, l]) => l <= m.level).map(([a]) => a));
+    if (!ids.length || ids.length > 4 || ids.some((a) => typeof a !== "string" || !learnable.has(a)) || new Set(ids).size !== ids.length)
+      return pmError(b.morty_labs ? "MORTY_LABS_INVALID" : "OWNED_MORTIES_INVALID");
+    const d = safeJson(m.data);
+    const old = new Map<string, any>((Array.isArray(d.owned_attacks) ? d.owned_attacks : []).filter((a: any) => a && a.attack_id).map((a: any) => [a.attack_id, a]));
+    d.owned_attacks = (ids as string[]).map((a, i) => {
+      const ps = MP_ATTACKS[a]?.[1] ?? 10;
+      const prev = old.get(a);
+      return { attack_id: a, pp: prev && typeof prev.pp === "number" ? Math.min(prev.pp, ps) : ps, pp_stat: ps, position: i };
+    });
+    m.data = JSON.stringify(d);
+    stmts.push(ctx.env.DB.prepare("UPDATE owned_mortys SET data = ? WHERE id = ? AND user_id = ?").bind(m.data, m.id, user.id));
+    out.push(ownedMortyDict(m));
+  }
+  await ctx.env.DB.batch(stmts);
+  const c = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
+  return json({ coupons: c?.coupons ?? 0, owned_morties: out });
+}
+
 // POST /pm/session/buy-item {session_id, item_id} -> BuyItemResponse {coins, coupons, result: {item_id, quantity}}.
 // Errors from eBuyItemError: ITEM_ID_INVALID, PLAYER_LEVEL, INSUFFICIENT_COINS, INSUFFICIENT_COUPONS, ITEM_LIMIT.
 export async function buyItem(ctx: Ctx): Promise<Response> {

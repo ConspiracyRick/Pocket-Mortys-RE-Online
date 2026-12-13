@@ -79,6 +79,7 @@ const routes: [string, string, Handler][] = [
   ["POST", "/pm/session/buy-item", pm.buyItem],
   ["POST", "/pm/session/use-item", pm.useItem],
   ["POST", "/pm/session/recipe/use", pm.useRecipe],
+  ["POST", "/pm/session/owned_morties/learn_attacks", pm.learnAttacks],
   ["POST", "/pm/session/use-shiny-potion", pm.useShinyPotion],
   ["POST", "/pm/session/owned_morties/lock", pm.lockMorty],
   ["POST", "/pm/session/owned_morties/attempt-release-multiple", pm.attemptReleaseMortys],

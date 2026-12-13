@@ -225,6 +225,11 @@ sqlite.prepare("UPDATE pm_items SET quantity = 1 WHERE user_id = ? AND item_id =
 assert.equal((await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeSerum" })).error.code, "RECIPE_ITEM_RESULT_LIMIT");
 sqlite.prepare("UPDATE pm_items SET quantity = 2 WHERE user_id = ? AND item_id = 'ItemSerum'").run(cuid);
 sqlite.prepare("DELETE FROM pm_items WHERE user_id = ? AND item_id IN ('ItemBattery', 'ItemFleeb')").run(cuid);
+// Morty Lab: a level-5 MortyDefault can only know AttackOutburst (level 1); a higher-level attack or someone else's Morty is refused.
+const la = await post("/pm/session/owned_morties/learn_attacks", { session_id: sid, owned_morties: [{ owned_morty_id: hu.ids[0], attack_ids: ["AttackOutburst"] }], morty_labs: true });
+assert.equal(typeof la.coupons, "number"); assert.deepEqual(la.owned_morties[0].owned_attacks.map((a) => [a.attack_id, a.position]), [["AttackOutburst", 0]]);
+assert.equal((await post("/pm/session/owned_morties/learn_attacks", { session_id: sid, owned_morties: [{ owned_morty_id: hu.ids[0], attack_ids: ["AttackCry"] }], morty_labs: true })).error.code, "MORTY_LABS_INVALID");
+assert.equal((await post("/pm/session/owned_morties/learn_attacks", { session_id: sid, owned_morties: [{ owned_morty_id: "nope", attack_ids: ["AttackOutburst"] }], morty_labs: true })).error.code, "OWNED_MORTIES_INVALID");
 assert.equal((await post("/pm/session/use-item", { session_id: sid, owned_morty_id: hu.ids[0], item_id: "ItemSerum" })).error.code, "FAILED"); // full HP
 assert.equal((await post("/pm/session/use-item", { session_id: sid, owned_morty_id: hu.ids[0], item_id: "ItemPoisonCure" })).error.code, "FAILED"); // none owned
 const hu2 = await post("/session/owned_morties/upload", { mortys: [{ mortyId: "MortyDefault", level: 5, data: { hp: 5, hp_stat: 40 } }] }, tk.token);
