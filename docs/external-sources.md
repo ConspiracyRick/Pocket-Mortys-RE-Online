@@ -66,3 +66,12 @@ A fan PC/PS Vita recompile of an older Pocket Mortys (Unity 2018.2, build 1.0.24
   brackets about 1/10 the size (1, 2, 3, 4-5, 6-10, 11-20, 21-30, 31-50, 51-75...), plus a VICTORY reward of
   2000 coins and 1 Morty chip for everyone who beats the boss (RAID_VICTORY_REWARD).
 - It has no Anatomy Park or Froopyland quest code, so it doesn't help with those.
+
+## Project-Pocket-Mortys/NodeJS and /.github, re-checked 2026-12-13 (facts only; GPLv3 code not used)
+- /event/brackets in server.js holds the Killer Asteroid raid's reward rows (RaidBossKillerAsteroid_2025): per rank
+  bracket a base reward and a bonus that comes when the boss is beaten. Now src/mpRaidEvents.ts.
+- `events` table: the same raid's settings (world 1, tile 37,58, threat 10, 30,860,800 HP, 60,275 health bars,
+  50 permits to start, buy-in 1, no ticket); also a Moving Mortys event (MortyMiami at 35,56).
+- /session/battle-custom-battle is an empty stub there: no Anatomy Park FTUE battle teams.
+- .github/sp/gacha-info: the campaign gacha's configuration (drop rates 80/12/6/2 for divisions 1-4, promo chance
+  0.06, the three pulls' contents). Used by the client's built-in default (GachaData), with the port's own costs.
