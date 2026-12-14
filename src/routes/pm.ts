@@ -1784,7 +1784,7 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   if (st.over) {
     await ctx.env.DB.prepare("DELETE FROM pm_battles WHERE id = ?").bind(bt.id).run();
     // Trainer battles (other players and bot trainers) count for the PvP challenges.
-    if (bt.type === "PvA") await arenaBattleOver(ctx.env, user.id, outcome);
+    if (bt.type === "PvA") await arenaBattleOver(ctx.env, user.id, outcome, st.wildId?.startsWith("arena:") ? st.wildId.slice(6) : undefined);
     if (bt.type === "PvWM" && outcome === "WIN") await challengeProgress(ctx.env, user.id, "BattleWinPvWM");
     if (st.mm && (outcome === "WIN" || outcome === "CAUGHT")) {
       await ctx.env.DB.prepare("UPDATE pm_mm_passes SET claimed = 1 WHERE user_id = ? AND event_id = ?").bind(user.id, st.mm.event_id).run();
@@ -2649,6 +2649,11 @@ const ARENA_WEEK = 7 * 86400;
 const ARENA_GRACE = 3600;
 const ARENA_WIN = 25;
 const ARENA_LOSE = 10;
+// A defence team that was attacked while its owner was away: it gives up ARENA_DEFENDER_LOSE when the attacker wins
+// and earns ARENA_DEFENDER_WIN when the attacker loses ("While You Were Away / Your Defense Team Lost", seen in
+// gameplay footage; the client works the defence change out from the score it last saw). Port values.
+const ARENA_DEFENDER_LOSE = 10;
+const ARENA_DEFENDER_WIN = 5;
 // pocketmortys.net Fight Pits guide: 1 Isotope per fight (max 5, one back every 30 minutes), or 2 Club Rick coupons
 // when out of Isotopes.
 const ARENA_PREMIUM_COST = 2;
@@ -2843,7 +2848,7 @@ export async function arenaBattle(ctx: Ctx): Promise<Response> {
   const energyLeft = useEnergy ? e.energy - 1 : e.energy;
   const meta = {
     event_id: eventId, shard_id: 0, target_trophy_count: 0, attacker_score: score, defender_score: defenderScore, used_energy: useEnergy,
-    energy: energyLeft, attacker_win_delta: ARENA_WIN, attacker_lose_delta: ARENA_LOSE, defender_win_delta: 0, defender_lose_delta: 0,
+    energy: energyLeft, attacker_win_delta: ARENA_WIN, attacker_lose_delta: ARENA_LOSE, defender_win_delta: opp ? ARENA_DEFENDER_WIN : 0, defender_lose_delta: opp ? ARENA_DEFENDER_LOSE : 0,
     elo_lose_if_run: ARENA_LOSE, attacker_rank: rank, found_opponent: !!opp,
   };
   await queueEvent(ctx.env, user.id, "battle_start", {
@@ -2857,11 +2862,15 @@ export async function arenaBattle(ctx: Ctx): Promise<Response> {
 }
 
 // A finished PvA battle: trophies for the current event (a win +ARENA_WIN, a loss or running -ARENA_LOSE).
-export async function arenaBattleOver(env: Env, userId: string, outcome: string): Promise<void> {
+export async function arenaBattleOver(env: Env, userId: string, outcome: string, defenderId?: string): Promise<void> {
   const eventId = arenaEventId(arenaWeekStart(now()));
   const delta = outcome === "WIN" ? ARENA_WIN : -ARENA_LOSE;
   await env.DB.prepare("UPDATE pm_arena_scores SET score = MAX(0, score + ?), updated_at = ? WHERE event_id = ? AND user_id = ?")
     .bind(delta, now(), eventId, userId).run();
+  if (defenderId && defenderId !== ARENA_BOT_ID && defenderId !== userId) {
+    const d = outcome === "WIN" ? -ARENA_DEFENDER_LOSE : ARENA_DEFENDER_WIN;
+    await env.DB.prepare("UPDATE pm_arena_scores SET score = MAX(0, score + ?) WHERE event_id = ? AND user_id = ?").bind(d, eventId, defenderId).run();
+  }
   await challengeProgress(env, userId, "BattleCompleteArena");
   if (outcome === "WIN") await challengeProgress(env, userId, "BattleWinArena");
 }
