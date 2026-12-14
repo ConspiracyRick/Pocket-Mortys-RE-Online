@@ -432,6 +432,32 @@ assert.deepEqual(await post("/pm/session/player-flag", { session_id: sid, player
 await post("/pm/session/player-flag", { session_id: sid, player_id: uid2, opponent_type: "USER" });
 await post("/pm/session/player-flag", { session_id: sid, player_id: uid });
 assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM pm_player_reports").get().n, 1);
+// Moving Mortys: today's event, a pass (coins), the Morty's spot, wrong dimension refused, a battle where it is
+const mml = await post("/pm/moving-mortys/events/list", { player_id: uid });
+assert.equal(mml.event_data.length, 1);
+const mmEv = mml.event_data[0];
+assert.ok(mmEv.event_id.startsWith("moving-mortys-")); assert.equal(mmEv.easy_mode.mode_id, "moving-mortys-easy");
+assert.equal(mml.update_data, undefined);
+if (mmEv.phase === "ACTIVE") {
+  sqlite.prepare("UPDATE users SET coins = 0 WHERE id = ?").run(uid);
+  assert.equal((await post("/pm/moving-mortys/purchase-pass", { session_id: sid, player_id: uid, event_id: mmEv.event_id, mode_id: "moving-mortys-easy" })).error.code, "NOT_ENOUGH_CURRENCY");
+  assert.equal((await post("/pm/moving-mortys/purchase-pass", { session_id: sid, player_id: uid, event_id: mmEv.event_id, mode_id: "nope" })).error.code, "INVALID_MODE");
+  sqlite.prepare("UPDATE users SET coins = 5000 WHERE id = ?").run(uid);
+  const mmp = await post("/pm/moving-mortys/purchase-pass", { session_id: sid, player_id: uid, event_id: mmEv.event_id, mode_id: "moving-mortys-easy" });
+  assert.equal(mmp.coins, 4000); assert.ok(mmp.update_data.dimension >= 1 && mmp.update_data.dimension <= 2);
+  assert.equal((await post("/pm/moving-mortys/purchase-pass", { session_id: sid, player_id: uid, event_id: mmEv.event_id, mode_id: "moving-mortys-easy" })).error.code, "PLAYER_ALREADY_IN_EVENT");
+  assert.deepEqual((await post("/pm/moving-mortys/events/list", { player_id: uid })).update_data.location, mmp.update_data.location);
+  const wrong = String(mmp.update_data.dimension === 1 ? 2 : 1);
+  sqlite.prepare("UPDATE pm_sessions SET world_id = ? WHERE session_id = ?").run(wrong, sid);
+  assert.equal((await post("/pm/moving-mortys/battle", { session_id: sid, player_id: uid, event_id: mmEv.event_id })).error.code, "NOT_IN_CORRECT_DIMENSION");
+  sqlite.prepare("UPDATE pm_sessions SET world_id = ?, pos_x = ?, pos_z = ? WHERE session_id = ?").run(String(mmp.update_data.dimension), mmp.update_data.location.x, mmp.update_data.location.z, sid);
+  await post("/pm/session/battle/events", { session_id: sid });
+  assert.ok(!(await post("/pm/moving-mortys/battle", { session_id: sid, player_id: uid, event_id: mmEv.event_id })).error);
+  const mmStart = (await post("/pm/session/battle/events", { session_id: sid })).events.find((e) => e.event === "battle_start").data;
+  assert.equal(mmStart.battle_type, "PvMM"); assert.equal(mmStart.opponent.morty_id, mmEv.reward_morty_id);
+  sqlite.prepare("DELETE FROM pm_battles WHERE id = ?").run(mmStart.battle_id);
+  sqlite.prepare("UPDATE pm_sessions SET world_id = '1' WHERE session_id = ?").run(sid);
+}
 const name2 = sqlite.prepare("SELECT username FROM users WHERE id = ?").get(uid2).username;
 assert.equal((await post("/pm/session/friend/search", { session_id: sid, username: "" })).error.code, "QUERY_INVALID");
 assert.equal((await post("/pm/session/friend/search", { session_id: sid, username: "nobody_here_123" })).error.code, "FAILED");

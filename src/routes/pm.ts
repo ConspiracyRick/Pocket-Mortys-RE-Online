@@ -16,6 +16,7 @@ import { MP_AVATARS } from "../mpAvatars.js";
 import { currentEnergy } from "./arena.js";
 import { ARENA_REWARD_BRACKETS } from "../mpArena.js";
 import { pickWildMorty } from "../mpDimensions.js";
+import { MM_CYCLE_SECONDS, MM_MODES, mmCycle, mmDimension, mmEventById, mmEventDict, mmEventFor, mmHash, mmPhase, type MMEvent } from "../mpMovingMortys.js";
 
 const USERNAME = /^[A-Za-z0-9_\-]{3,20}$/;
 const PING_INTERVAL = 30;   // seconds between client pings
@@ -367,6 +368,127 @@ export async function emoteP2p(ctx: Ctx): Promise<Response> {
   if ((!MP_EMOTES.includes(emote) && !MP_BATTLE_EMOTES.includes(emote)) || !to || to === user.id) return json({});
   const there = await ctx.env.DB.prepare("SELECT 1 AS ok FROM pm_sessions WHERE user_id = ? AND last_ping > ?").bind(to, now() - ROOM_ACTIVE).first();
   if (there) await queueEvent(ctx.env, to, "emote_p2p", { player_id: user.id, emote });
+  return json({});
+}
+
+// ---- Moving Mortys (NetworkMovingMortysAPI; schedule, modes and rewards in src/mpMovingMortys.ts) ----
+
+type MMPass = { user_id: string; event_id: string; mode_id: string; shard_id: string; claimed: number; last_cycle: number; phase_told: string };
+
+// Where the shard's Morty is this cycle: a walkable tile of its dimension, the same for everyone in the shard.
+async function mmLocation(env: Env, shard: string, dimension: number, cycle: number): Promise<{ x: number; z: number }> {
+  const world = String(dimension);
+  const n = (await env.DB.prepare("SELECT COUNT(*) AS n FROM pm_world_tiles WHERE world_id = ?").bind(world).first<{ n: number }>())?.n ?? 0;
+  if (!n) return { x: 35, z: 56 };
+  const tile = await env.DB.prepare("SELECT x, z FROM pm_world_tiles WHERE world_id = ? ORDER BY x, z LIMIT 1 OFFSET ?")
+    .bind(world, mmHash(`${shard}:${cycle}:tile`) % n).first<{ x: number; z: number }>();
+  return tile ?? { x: 35, z: 56 };
+}
+
+// NetworkMovingMortysAPI.TeleportMessage for a pass.
+async function mmTeleportMessage(env: Env, ev: MMEvent, pass: MMPass, t: number): Promise<Record<string, unknown>> {
+  const mode = MM_MODES[pass.mode_id] ?? MM_MODES["moving-mortys-easy"];
+  const cycle = mmCycle(ev, t);
+  const dimension = mmDimension(pass.shard_id, mode, cycle);
+  const location = await mmLocation(env, pass.shard_id, dimension, cycle);
+  const previous = ev.start + cycle * MM_CYCLE_SECONDS;
+  return {
+    event_id: ev.event_id, mode_id: pass.mode_id, shard_id: pass.shard_id, dimension, location,
+    previous_timestamp: previous, timestamp: Math.min(previous + MM_CYCLE_SECONDS, ev.end), has_claimed_reward: !!pass.claimed,
+    next_event_active: mmPhase(ev, t) === "ACTIVE" ? null : new Date(ev.end * 1000).toISOString(),
+  };
+}
+
+// Run on every event poll: tells a pass holder about each new jump (pre/teleport/post) and the event's grace and end.
+async function mmTick(env: Env, userId: string): Promise<void> {
+  const t = now();
+  const ev = mmEventFor(t);
+  const pass = await env.DB.prepare("SELECT * FROM pm_mm_passes WHERE user_id = ? AND event_id = ?").bind(userId, ev.event_id).first<MMPass>();
+  if (!pass) return;
+  const phase = mmPhase(ev, t);
+  if (phase !== pass.phase_told) {
+    await env.DB.prepare("UPDATE pm_mm_passes SET phase_told = ? WHERE user_id = ? AND event_id = ?").bind(phase, userId, ev.event_id).run();
+    await queueEvent(env, userId, phase === "GRACE" ? "moving_mortys_grace" : "moving_mortys_end", mmEventDict(ev, t));
+  }
+  const cycle = mmCycle(ev, t);
+  if (pass.claimed || cycle <= pass.last_cycle) return;
+  await env.DB.prepare("UPDATE pm_mm_passes SET last_cycle = ? WHERE user_id = ? AND event_id = ?").bind(cycle, userId, ev.event_id).run();
+  if (pass.last_cycle < 0) return; // the purchase answer already carried this cycle
+  const msg = await mmTeleportMessage(env, ev, pass, t);
+  for (const e of ["moving_mortys_pre_teleport", "moving_mortys_teleport", "moving_mortys_post_teleport"]) await queueEvent(env, userId, e, msg);
+}
+
+// POST /pm/moving-mortys/events/list {player_id} -> {event_data: [MPMovingMortysData], update_data?, next_event_active?}
+export async function mmEventsList(ctx: Ctx): Promise<Response> {
+  const b = await body(ctx);
+  const playerId = typeof b.player_id === "string" ? b.player_id : "";
+  const t = now();
+  const ev = mmEventFor(t);
+  const out: Record<string, unknown> = { event_data: [mmEventDict(ev, t)] };
+  if (mmPhase(ev, t) !== "ACTIVE") out.next_event_active = new Date(ev.end * 1000).toISOString();
+  if (playerId) {
+    const pass = await ctx.env.DB.prepare("SELECT * FROM pm_mm_passes WHERE user_id = ? AND event_id = ?").bind(playerId, ev.event_id).first<MMPass>();
+    if (pass) out.update_data = await mmTeleportMessage(ctx.env, ev, pass, t);
+  }
+  return json(out);
+}
+
+// POST /pm/moving-mortys/purchase-pass {player_id, event_id, mode_id, session_id} -> {coins, coupons, shard_id,
+// update_data}. eMovingMortysError: EVENT_INACTIVE outside the active phase, INVALID_MODE, PLAYER_ALREADY_IN_EVENT,
+// NOT_ENOUGH_CURRENCY.
+export async function mmPurchasePass(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const t = now();
+  const ev = mmEventById(typeof b.event_id === "string" ? b.event_id : "");
+  if (!ev || mmPhase(ev, t) !== "ACTIVE" || t < ev.start) return pmError("EVENT_INACTIVE");
+  const mode = MM_MODES[typeof b.mode_id === "string" ? b.mode_id : ""];
+  if (!mode) return pmError("INVALID_MODE");
+  if (await ctx.env.DB.prepare("SELECT 1 FROM pm_mm_passes WHERE user_id = ? AND event_id = ?").bind(user.id, ev.event_id).first()) return pmError("PLAYER_ALREADY_IN_EVENT");
+  const col = mode.currency === "COUPON" ? "coupons" : "coins";
+  const paid = await ctx.env.DB.prepare(`UPDATE users SET ${col} = ${col} - ? WHERE id = ? AND ${col} >= ?`).bind(mode.cost_of_entry, user.id, mode.cost_of_entry).run();
+  if (!paid.meta.changes) return pmError("NOT_ENOUGH_CURRENCY");
+  const pass: MMPass = { user_id: user.id, event_id: ev.event_id, mode_id: mode.mode_id, shard_id: `${ev.event_id}:${mode.mode_id}`, claimed: 0, last_cycle: mmCycle(ev, t), phase_told: "ACTIVE" };
+  await ctx.env.DB.prepare("INSERT INTO pm_mm_passes (user_id, event_id, mode_id, shard_id, claimed, last_cycle, phase_told, created_at) VALUES (?, ?, ?, ?, 0, ?, 'ACTIVE', ?)")
+    .bind(user.id, ev.event_id, mode.mode_id, pass.shard_id, pass.last_cycle, t).run();
+  const money = await ctx.env.DB.prepare("SELECT coins, coupons FROM users WHERE id = ?").bind(user.id).first<{ coins: number; coupons: number }>();
+  return json({ coins: money?.coins ?? 0, coupons: money?.coupons ?? 0, shard_id: pass.shard_id, update_data: await mmTeleportMessage(ctx.env, ev, pass, t) });
+}
+
+// POST /pm/moving-mortys/battle {player_id, event_id, session_id}: battle the shard's Moving Morty (battle type
+// PvMM). The player has to be in its dimension and within a few tiles of it (NOT_IN_CORRECT_DIMENSION otherwise);
+// the event can't have ended (EVENT_INACTIVE), and a pass that already won is done (PLAYER_ALREADY_IN_EVENT). It's a
+// few levels above the player's best Morty and may be shiny or pulsing (the mode's chances).
+export async function mmBattle(ctx: Ctx): Promise<Response> {
+  const { user, sessionId, b } = await requireSession(ctx);
+  const t = now();
+  const ev = mmEventById(typeof b.event_id === "string" ? b.event_id : "");
+  if (!ev || t < ev.start || mmPhase(ev, t) === "END") return pmError("EVENT_INACTIVE");
+  const pass = await ctx.env.DB.prepare("SELECT * FROM pm_mm_passes WHERE user_id = ? AND event_id = ?").bind(user.id, ev.event_id).first<MMPass>();
+  if (!pass) return pmError("NO_SUCH_PLAYER");
+  if (pass.claimed) return pmError("PLAYER_ALREADY_IN_EVENT");
+  const msg = await mmTeleportMessage(ctx.env, ev, pass, t);
+  const sess = await ctx.env.DB.prepare("SELECT world_id, pos_x, pos_z FROM pm_sessions WHERE session_id = ?").bind(sessionId)
+    .first<{ world_id: string | null; pos_x: number | null; pos_z: number | null }>();
+  const loc = msg.location as { x: number; z: number };
+  if (!sess || sess.world_id !== String(msg.dimension)) return pmError("NOT_IN_CORRECT_DIMENSION");
+  if (sess.pos_x != null && sess.pos_z != null && Math.abs(sess.pos_x - loc.x) + Math.abs(sess.pos_z - loc.z) > 4) return pmError("NOT_IN_CORRECT_DIMENSION");
+  const mine = await playerBattleMortys(ctx.env, user.id);
+  if (!mine.some((m) => m.hp > 0)) return pmError("UNKNOWN");
+  const mode = MM_MODES[pass.mode_id] ?? MM_MODES["moving-mortys-easy"];
+  const lv = Math.max(...mine.map((m) => m.level));
+  const enemy = battleMorty("mm-" + randomId(8), ev.reward_morty_id, Math.min(100, lv + 3), 0, {}, false);
+  const r = Math.random();
+  enemy.variant = r < mode.pulsing_reward_chance ? 2 : r < mode.pulsing_reward_chance + mode.shiny_reward_chance ? 1 : 0;
+  const st: BState = { player: mine, pActive: Math.max(0, mine.findIndex((m) => m.hp > 0)), enemy: [enemy], eActive: 0, turn: 0, wildId: null, over: false, mm: { event_id: ev.event_id } };
+  const id = randomId(16);
+  await ctx.env.DB.prepare("INSERT INTO pm_battles (id, user_id, type, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(id, user.id, "PvMM", JSON.stringify(st), now(), now()).run();
+  await queueEvent(ctx.env, user.id, "battle_start", {
+    battle_id: id, battle_type: "PvMM",
+    player: { player_id: user.id, owned_morties: mine.map(bMortyDict), active_owned_morty: mine[st.pActive].id, move_log: {} },
+    opponent: { wild_morty_id: enemy.id, morty_id: ev.reward_morty_id, owned_morties: [bMortyDict(enemy)], active_owned_morty: enemy.id },
+    meta: { event_id: ev.event_id },
+  });
   return json({});
 }
 
@@ -1115,6 +1237,7 @@ export async function queueEvent(env: Env, userId: string, event: string, data: 
 
 // Takes (and deletes) a player's queued events, oldest first.
 export async function takeEvents(env: Env, userId: string): Promise<{ event: string; data: string }[]> {
+  await mmTick(env, userId);
   const rows = await env.DB.prepare("SELECT id, event, data FROM pm_events WHERE user_id = ? ORDER BY id LIMIT 50").bind(userId).all<{ id: number; event: string; data: string }>();
   const list = rows.results ?? [];
   if (list.length) await env.DB.prepare(`DELETE FROM pm_events WHERE id IN (${list.map(() => "?").join(",")})`).bind(...list.map((r) => r.id)).run();
@@ -1128,7 +1251,7 @@ type BMorty = {
   ivs?: MortyStatBlock; evs?: MortyStatBlock;
 };
 type MortyStatBlock = { hp: number; atk: number; def: number; spd: number };
-type BState = { player: BMorty[]; pActive: number; enemy: BMorty[]; eActive: number; turn: number; wildId: string | null; over: boolean };
+type BState = { player: BMorty[]; pActive: number; enemy: BMorty[]; eActive: number; turn: number; wildId: string | null; over: boolean; mm?: { event_id: string } };
 
 // The stat names the attack data uses (MortyDefs.ApplyStatModifier); "Crit" stages add 10% crit chance each.
 const STAT_KEYS = ["Attack", "Defence", "Speed", "Accuracy", "Evade", "Crit"];
@@ -1586,16 +1709,19 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
   }
   const playerData: Record<string, unknown> = {};
   if (itemsLeft) playerData.owned_items = [itemsLeft];
-  if (caught) {
-    // The caught Morty joins the player's collection (not the deck) with its battle HP and attacks.
+  // A Morty joins the player's collection (not the deck) with its battle HP and attacks: a caught one, or the Moving
+  // Mortys reward. It keeps the IVs it fought with and starts with no EVs.
+  const grantMorty = async (m: BMorty) => {
     const id = crypto.randomUUID();
-    // It keeps the IVs it fought with; caught Mortys start with no EVs.
-    const d = { ...bMortyDict(caught), evolution_points: 0, ivs: caught.ivs, evs: { hp: 0, atk: 0, def: 0, spd: 0 } } as Record<string, unknown>;
+    const d = { ...bMortyDict(m), evolution_points: 0, ivs: m.ivs, evs: { hp: 0, atk: 0, def: 0, spd: 0 } } as Record<string, unknown>;
     delete d.owned_morty_id; delete d.morty_id; delete d.level; delete d.xp;
     await ctx.env.DB.prepare("INSERT INTO owned_mortys (id, user_id, morty_id, level, xp, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .bind(id, user.id, caught.morty_id, caught.level, caught.level ** 3, JSON.stringify(d), now()).run();
-    const owned = ownedMortyDict({ id, morty_id: caught.morty_id, level: caught.level, xp: caught.level ** 3, data: JSON.stringify(d), locked: 0, mp_locked: 0 });
-    const reward = { type: "MORTY", morty_id: caught.morty_id, level: caught.level, variant: caught.variant, amount: 1, amount_received: 1, added_to_active_deck: false, owned_morty: owned };
+      .bind(id, user.id, m.morty_id, m.level, m.level ** 3, JSON.stringify(d), now()).run();
+    const owned = ownedMortyDict({ id, morty_id: m.morty_id, level: m.level, xp: m.level ** 3, data: JSON.stringify(d), locked: 0, mp_locked: 0 });
+    return { type: "MORTY", morty_id: m.morty_id, level: m.level, variant: m.variant, amount: 1, amount_received: 1, added_to_active_deck: false, owned_morty: owned };
+  };
+  if (caught) {
+    const reward = await grantMorty(caught);
     (acts[acts.length - 1] as Record<string, unknown>).reward = reward;
     playerData.rewards = [reward];
     await challengeProgress(ctx.env, user.id, "BattleCatchPvWM");
@@ -1626,6 +1752,8 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
       outcome = st.player.some((m) => m.hp > 0) ? "FORCE_SWITCH" : "LOSE";
     }
   }
+  // Beating the Moving Morty also gives it (a caught one is already the player's).
+  if (st.mm && outcome === "WIN") playerData.rewards = [await grantMorty(foe)];
   st.turn++;
   st.over = outcome === "WIN" || outcome === "LOSE" || outcome === "RUN" || outcome === "CAUGHT";
   await ctx.env.DB.prepare("UPDATE pm_battles SET state = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(st), now(), bt.id).run();
@@ -1634,6 +1762,10 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     await ctx.env.DB.prepare("DELETE FROM pm_battles WHERE id = ?").bind(bt.id).run();
     // Trainer battles (other players and bot trainers) count for the PvP challenges.
     if (bt.type === "PvA") await arenaBattleOver(ctx.env, user.id, outcome);
+    if (st.mm && (outcome === "WIN" || outcome === "CAUGHT")) {
+      await ctx.env.DB.prepare("UPDATE pm_mm_passes SET claimed = 1 WHERE user_id = ? AND event_id = ?").bind(user.id, st.mm.event_id).run();
+      await queueEvent(ctx.env, user.id, "moving_mortys_claimed_reward", { player_id: user.id, event_id: st.mm.event_id });
+    }
     if (bt.type === "PvP" || bt.type === "PvB" || bt.type === "PvA") {
       if (outcome !== "RUN") await challengeProgress(ctx.env, user.id, "BattleCompletePvP");
       if (outcome === "WIN") await challengeProgress(ctx.env, user.id, "BattleWinPvP");
