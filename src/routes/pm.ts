@@ -13,6 +13,7 @@ import { MP_EVOLUTIONS } from "../mpEvolutions.js";
 import { MP_GACHA_ITEMS, MP_MORTYS_BY_DIVISION } from "../mpGacha.js";
 import { AttackEffect, MP_ATTACKS, MP_MORTYS } from "../mpBattleData.js";
 import { MP_AVATARS } from "../mpAvatars.js";
+import { raidBossesForWorld } from "../mpRaid.js";
 import { currentEnergy } from "./arena.js";
 import { ARENA_REWARD_BRACKETS } from "../mpArena.js";
 import { pickWildMorty } from "../mpDimensions.js";
@@ -328,7 +329,7 @@ export async function position(ctx: Ctx): Promise<Response> {
 export async function roomUsers(ctx: Ctx): Promise<Response> {
   const { user, sessionId } = await requireSession(ctx);
   const me = await ctx.env.DB.prepare("SELECT world_id FROM pm_sessions WHERE session_id = ?").bind(sessionId).first<{ world_id: string | null }>();
-  if (!me?.world_id) return json({ world_id: null, users: [], wild_morties: [], bots: [] });
+  if (!me?.world_id) return json({ world_id: null, users: [], wild_morties: [], bots: [], raid_bosses: [] });
   const rows = await ctx.env.DB.prepare(
     `SELECT u.id, u.username, u.avatar_id, s.pos_x, s.pos_z, s.facing FROM pm_sessions s JOIN users u ON u.id = s.user_id
      WHERE s.world_id = ? AND s.user_id != ? AND s.last_ping > ? AND s.pos_x IS NOT NULL ORDER BY s.last_ping DESC LIMIT 30`
@@ -338,6 +339,7 @@ export async function roomUsers(ctx: Ctx): Promise<Response> {
     users: (rows.results ?? []).map((r) => ({ player_id: r.id, username: r.username, player_avatar_id: r.avatar_id, x: r.pos_x, z: r.pos_z, direction: r.facing })),
     wild_morties: await wildMortys(ctx.env, me.world_id),
     bots: await roomBots(ctx.env, me.world_id, user.id),
+    raid_bosses: await raidBossesForWorld(ctx.env, me.world_id),
   });
 }
 
