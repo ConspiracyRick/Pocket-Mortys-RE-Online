@@ -342,6 +342,8 @@ export async function roomUsers(ctx: Ctx): Promise<Response> {
 
 // World emotes (MPWorldEmoteBarUI's buttons; MPEmoteDefs.p2pEmoteIds are the same ids).
 const MP_EMOTES = ["battle", "friend", "thumbsUp", "thumbsDo", "peace", "poop"];
+// Battle emotes (MPBattleEmoteBarUI: the UI/Multiplayer/MPBattle/emotes prefabs), sent to the opponent with emote/p2p.
+const MP_BATTLE_EMOTES = ["laughing", "smug", "mad", "sad", "scared", "trauma", "sleeping", "busy"];
 
 // POST /pm/session/emote/room {session_id, emote}: everyone else in the player's room gets the event emote_room
 // {player_id, emote}. Unknown emotes and players outside a room are ignored ({}), like the original's fire-and-forget.
@@ -362,7 +364,7 @@ export async function emoteP2p(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
   const emote = typeof b.emote === "string" ? b.emote : "";
   const to = typeof b.player_id === "string" ? b.player_id : "";
-  if (!MP_EMOTES.includes(emote) || !to || to === user.id) return json({});
+  if ((!MP_EMOTES.includes(emote) && !MP_BATTLE_EMOTES.includes(emote)) || !to || to === user.id) return json({});
   const there = await ctx.env.DB.prepare("SELECT 1 AS ok FROM pm_sessions WHERE user_id = ? AND last_ping > ?").bind(to, now() - ROOM_ACTIVE).first();
   if (there) await queueEvent(ctx.env, to, "emote_p2p", { player_id: user.id, emote });
   return json({});
