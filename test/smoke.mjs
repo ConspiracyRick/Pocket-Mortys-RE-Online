@@ -231,22 +231,32 @@ sqlite.prepare("UPDATE pm_items SET quantity = 1 WHERE user_id = ? AND item_id =
 assert.equal((await post("/pm/session/recipe/use", { session_id: sid, recipe_id: "RecipeSerum" })).error.code, "RECIPE_ITEM_RESULT_LIMIT");
 sqlite.prepare("UPDATE pm_items SET quantity = 2 WHERE user_id = ? AND item_id = 'ItemSerum'").run(cuid);
 sqlite.prepare("DELETE FROM pm_items WHERE user_id = ? AND item_id IN ('ItemBattery', 'ItemFleeb')").run(cuid);
-// Challenges: the craft counted once; a completed one is claimed once, then cools down for a day.
-const chl = await post("/pm/session/challenge/list", { session_id: sid });
-const cc = Object.values(chl).find((c) => c && c.challenge_id === "ChallengeCraft"); // (the test helper spreads the array into an object)
-assert.deepEqual([cc.progress, cc.target, cc.tag, cc.cooldown_expires, cc.is_daily], [1, 2, "Craft", 0, 1]);
-assert.equal((await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: "ChallengeCraft" })).error.code, "FAILED");
-sqlite.prepare("UPDATE pm_challenges SET progress = 2 WHERE user_id = ? AND challenge_id = 'ChallengeCraft'").run(cuid);
-// (reaching a target queues challenge_complete for the client)
-sqlite.prepare("DELETE FROM pm_challenges WHERE user_id = ? AND challenge_id = 'ChallengeWildMorty'").run(cuid);
-sqlite.prepare("INSERT INTO pm_challenges (user_id, challenge_id, progress, cooldown_until) VALUES (?, 'ChallengeWildMorty', 4, 0)").run(cuid);
-sqlite.prepare("DELETE FROM pm_events WHERE user_id = ? AND event = 'challenge_complete'").run(cuid);
+// Challenges: a daily board and a weekly board, drawn per player and period; progress counts by tag, a completed
+// one is claimed once and then waits for its board to turn over; bag overflow pays out in Flurbos.
 {
-  const { challengeProgress } = await import((process.env.WORKER_MODULE ?? "../.test-build/src/index.js").replace(/index\.js$/, "routes/pm.js"));
-  await challengeProgress(env, cuid, "WildMorty", 1);
-  await challengeProgress(env, cuid, "WildMorty", 1);
+  const { challengeProgress, __challengeBoard } = await import((process.env.WORKER_MODULE ?? "../.test-build/src/index.js").replace(/index\.js$/, "routes/pm.js"));
+  const chl = Object.values(await post("/pm/session/challenge/list", { session_id: sid })).filter((c) => c && c.challenge_id);
+  assert.equal(chl.filter((c) => c.is_daily === 1).length, 5, "five daily challenges");
+  assert.equal(chl.filter((c) => c.is_daily === 0).length, 4, "four weekly challenges");
+  assert.deepEqual(chl.map((c) => c.challenge_id), __challengeBoard(cuid, Math.floor(Date.now() / 1000)).map((s) => s.id), "the board is stable");
+  assert.ok(chl.every((c) => typeof c.end_time === "string" && !isNaN(Date.parse(c.end_time))));
+  const c0 = chl.find((c) => c.is_daily === 1);
+  assert.equal((await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: c0.challenge_id })).error.code, "FAILED");
+  sqlite.prepare("DELETE FROM pm_events WHERE user_id = ? AND event = 'challenge_complete'").run(cuid);
+  await challengeProgress(env, cuid, c0.tag, c0.target - 1);
+  await challengeProgress(env, cuid, c0.tag, 5);
   const n = sqlite.prepare("SELECT COUNT(*) AS n FROM pm_events WHERE user_id = ? AND event = 'challenge_complete'").get(cuid).n;
   assert.equal(n, 1, "challenge_complete queued once when the target is reached");
+  if (c0.reward_type === "ITEM") sqlite.prepare("INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, 10) ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = 10").run(cuid, c0.reward_id);
+  const claim = await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: c0.challenge_id });
+  assert.ok(claim.reward, "claimed");
+  if (c0.reward_type === "ITEM") {
+    assert.equal(claim.reward.amount_received, 0, "the bag was full");
+    assert.ok(claim.reward.substitute && claim.reward.substitute.type === "COIN" && claim.reward.substitute.amount_received > 0, "paid out in Flurbos");
+  }
+  assert.ok(claim.challenge.cooldown_expires > 0, "closed until the board turns over");
+  assert.equal((await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: c0.challenge_id })).error.code, "FAILED");
+  assert.equal((await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: "ChallengeCraft" })).error.code, "FAILED", "only board ids");
 }
 {
   // Battle maths follow the campaign code (MortyData.SetLevel, MortyDefs.ApplyDamage / GetXPEarned).
@@ -289,11 +299,13 @@ sqlite.prepare("DELETE FROM pm_events WHERE user_id = ? AND event = 'challenge_c
   assert.ok(MP_DIMENSIONS["6"].pools[3].includes(pickWildMorty("6", () => 0.999)), "highest roll is an exotic");
   assert.equal(pickWildMorty("99"), null);
 }
-assert.equal((await post("/pm/session/player-details", { session_id: sid })).challenge_reward, true);
-const ccl = await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: "ChallengeCraft" });
-assert.deepEqual([ccl.reward.type, ccl.reward.item_id, ccl.reward.amount_received], ["ITEM", "ItemSerum", 1]);
-assert.ok(ccl.challenge.cooldown_expires > Date.now() / 1000 + 23 * 3600); assert.equal(ccl.challenge.progress, 0);
-assert.equal((await post("/pm/session/challenge/claim-reward", { session_id: sid, challenge_id: "ChallengeCraft" })).error.code, "FAILED");
+{
+  // Another completed challenge raises the player's challenge_reward flag.
+  const { challengeProgress } = await import((process.env.WORKER_MODULE ?? "../.test-build/src/index.js").replace(/index\.js$/, "routes/pm.js"));
+  const open = Object.values(await post("/pm/session/challenge/list", { session_id: sid })).filter((c) => c && c.challenge_id && !c.cooldown_expires);
+  await challengeProgress(env, cuid, open[0].tag, open[0].target);
+  assert.equal((await post("/pm/session/player-details", { session_id: sid })).challenge_reward, true);
+}
 sqlite.prepare("UPDATE pm_items SET quantity = 2 WHERE user_id = ? AND item_id = 'ItemSerum'").run(cuid);
 // Morty Lab: a level-5 MortyDefault can only know AttackOutburst (level 1); a higher-level attack or someone else's Morty is refused.
 sqlite.prepare("UPDATE users SET coupons = 0 WHERE id = ?").run(cuid);

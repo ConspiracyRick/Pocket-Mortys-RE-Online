@@ -739,6 +739,7 @@ export async function learnAttacks(ctx: Ctx): Promise<Response> {
       ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?").bind(MORTY_LAB_COST, user.id, MORTY_LAB_COST),
     ]);
     if (!paid.meta.changes) return pmError("MORTY_LABS_INVALID");
+    await challengeProgress(ctx.env, user.id, "SpendPremium", MORTY_LAB_COST);
   }
   await ctx.env.DB.batch(stmts);
   const c = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
@@ -766,6 +767,9 @@ export async function buyItem(ctx: Ctx): Promise<Response> {
       .bind(shop.cost, shop.premiumCost, user.id, shop.cost, shop.premiumCost),
   ]);
   if (!paid.meta.changes) return pmError("INSUFFICIENT_COINS");
+  await challengeProgress(ctx.env, user.id, "PurchaseItemNumber");
+  await challengeProgress(ctx.env, user.id, "SpendGrind", shop.cost);
+  await challengeProgress(ctx.env, user.id, "SpendPremium", shop.premiumCost);
   await ctx.env.DB.prepare(
     `INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, 1)
      ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = quantity + 1`
@@ -924,6 +928,7 @@ export async function useItem(ctx: Ctx): Promise<Response> {
   ]);
   if (!spent.meta.changes) return pmError("FAILED");
   await ctx.env.DB.prepare("UPDATE owned_mortys SET data = ? WHERE id = ? AND user_id = ? AND locked = 0").bind(m.data, m.id, user.id).run();
+  await challengeProgress(ctx.env, user.id, "UseItemNumber");
   return json({
     owned_morty_id: m.id,
     item_id: itemId,
@@ -1148,6 +1153,7 @@ export async function absorbMortys(ctx: Ctx): Promise<Response> {
     if (JSON.stringify(next) !== JSON.stringify(list)) stmts.push(ctx.env.DB.prepare("UPDATE decks SET morty_ids = ? WHERE user_id = ? AND slot = ?").bind(JSON.stringify(next), user.id, d.slot));
   }
   await ctx.env.DB.batch(stmts);
+  if (replaceWith) await challengeProgress(ctx.env, user.id, "EvolveMorty");
   const state = await deckState(ctx.env, user.id);
   const dict = ownedMortyDict(result);
   return json({ removed, ...(replaceWith ? { created: dict } : { modified: dict }), decks: state.decks });
@@ -1202,6 +1208,7 @@ export async function gachaPull(ctx: Ctx): Promise<Response> {
   if (!product) return pmError("FAILED");
   const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?").bind(product.cost, user.id, product.cost).run();
   if (!paid.meta.changes) return pmError("INSUFFICIENT_COUPONS");
+  await challengeProgress(ctx.env, user.id, "SpendPremium", product.cost);
   const [lo, hi] = gachaLevels(await playerLevel(ctx.env, user.id));
   const result: Record<string, unknown>[] = [];
   const stmts = [];
@@ -1700,6 +1707,7 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     }
     await ctx.env.DB.prepare("UPDATE pm_items SET quantity = quantity - 1 WHERE user_id = ? AND item_id = ? AND quantity > 0").bind(user.id, itemId).run();
     itemsLeft = { item_id: itemId, quantity: have.quantity - 1 };
+    await challengeProgress(ctx.env, user.id, "UseItemNumber");
     const act: Record<string, unknown> = {
       type: "ITEM", item_id: itemId, owned_morty_id: target.id, success, effect_value: effectValue,
       attacker_player_id: user.id, defender_player_id: enemyId, attacker_morty_datas: [bMortyDict(target === foe ? me : target)], defender_morty_datas: [bMortyDict(foe)],
@@ -1777,6 +1785,7 @@ export async function battleMove(ctx: Ctx): Promise<Response> {
     await ctx.env.DB.prepare("DELETE FROM pm_battles WHERE id = ?").bind(bt.id).run();
     // Trainer battles (other players and bot trainers) count for the PvP challenges.
     if (bt.type === "PvA") await arenaBattleOver(ctx.env, user.id, outcome);
+    if (bt.type === "PvWM" && outcome === "WIN") await challengeProgress(ctx.env, user.id, "BattleWinPvWM");
     if (st.mm && (outcome === "WIN" || outcome === "CAUGHT")) {
       await ctx.env.DB.prepare("UPDATE pm_mm_passes SET claimed = 1 WHERE user_id = ? AND event_id = ?").bind(user.id, st.mm.event_id).run();
       await queueEvent(ctx.env, user.id, "moving_mortys_claimed_reward", { player_id: user.id, event_id: st.mm.event_id });
@@ -2005,6 +2014,7 @@ export async function tradingRequestMorty(ctx: Ctx): Promise<Response> {
   } else {
     const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?").bind(TRADE_PREMIUM_COST, user.id, TRADE_PREMIUM_COST).run();
     if (!paid.meta.changes) return pmError("FAILED");
+    await challengeProgress(ctx.env, user.id, "SpendPremium", TRADE_PREMIUM_COST);
   }
   const id = "trade-" + randomId(12);
   const lock = await ctx.env.DB.prepare("UPDATE owned_mortys SET locked = 1 WHERE id = ? AND user_id = ? AND locked = 0").bind(ownedId, user.id).run();
@@ -2160,57 +2170,118 @@ export async function tradingCancelTradeOffer(ctx: Ctx): Promise<Response> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Challenges (NetworkPlayerAPI.GetChallenges / ClaimChallenge, MPChallengeData dicts). The ids, tags and texts are the
-// v2.41.0 standing challenges (Challenge page of the localisation); the targets and rewards are the port's (the
-// original's came from its servers). Each is daily: once claimed it reopens CHALLENGE_COOLDOWN_SECONDS later with its
-// progress reset. Donations, crates and friend battles aren't in the port, so their challenges are left out.
-const CHALLENGE_COOLDOWN_SECONDS = 24 * 3600;
+// Challenges (NetworkPlayerAPI.GetChallenges / ClaimChallenge, MPChallengeData dicts). As in the original there are
+// two boards: Daily Challenges (is_daily 1, a new set every UTC day) and Weekly Challenges (is_daily 0, a new set
+// every Monday 00:00 UTC). Each player's set is drawn from the template pools below, seeded by player and period.
+// The templates, targets and rewards are the ones seen in gameplay footage of the live game (Paindex24's series:
+// e.g. "Morty Defeater: Win against 40 Wild Mortys in battle" -> Turbulent Juice Tube x2, "Master Trainer: Gain
+// 20 Morty levels" -> 750, "Streaker: Win 50 trainer battles" -> Speed Mega Seed); a few targets the footage didn't
+// show are the port's. A claimed challenge shows its cooldown until its board turns over. Instance ids are
+// "<template>#<period>"; the cell takes the title and description from the tag (MPChallengeCell.KeyFor).
 type ChallengeDef = { tag: string; target: number; rewardType: "COIN" | "COUPON" | "ITEM"; rewardId: string; amount: number };
-const MP_CHALLENGES: Record<string, ChallengeDef> = {
-  ChallengeWildMorty: { tag: "WildMorty", target: 5, rewardType: "COIN", rewardId: "", amount: 100 },
-  ChallengePvWMCatch: { tag: "BattleCatchPvWM", target: 3, rewardType: "ITEM", rewardId: "ItemMortyChip", amount: 1 },
-  ChallengeCraft: { tag: "Craft", target: 2, rewardType: "ITEM", rewardId: "ItemSerum", amount: 1 },
-  ChallengeLevelMorty: { tag: "MortyLevelUp", target: 5, rewardType: "COIN", rewardId: "", amount: 150 },
-  ChallengeLevelPlayer: { tag: "PlayerLevelUp", target: 1, rewardType: "COUPON", rewardId: "", amount: 1 },
-  ChallengeFriend: { tag: "FriendAdd", target: 1, rewardType: "COIN", rewardId: "", amount: 100 },
-  ChallengePvPComplete: { tag: "BattleCompletePvP", target: 3, rewardType: "COIN", rewardId: "", amount: 150 },
-  ChallengePvPWin: { tag: "BattleWinPvP", target: 3, rewardType: "COUPON", rewardId: "", amount: 1 },
+const C = (tag: string, target: number, rewardType: ChallengeDef["rewardType"], rewardId: string, amount: number): ChallengeDef =>
+  ({ tag, target, rewardType, rewardId, amount });
+const DAILY_CHALLENGES: Record<string, ChallengeDef> = {
+  ChallengeWildMorty: C("WildMorty", 5, "ITEM", "ItemSerum", 1),
+  ChallengePvWMWin10: C("BattleWinPvWM", 10, "COIN", "", 250),
+  ChallengePvWMWin20: C("BattleWinPvWM", 20, "ITEM", "ItemMrMeeseek", 2),
+  ChallengeLevelMorty: C("MortyLevelUp", 20, "COIN", "", 750),
+  ChallengePvWMCatch: C("BattleCatchPvWM", 5, "COIN", "", 750),
+  ChallengeItemUseNumber3: C("UseItemNumber", 3, "ITEM", "ItemSerum", 1),
+  ChallengeItemUseNumber4: C("UseItemNumber", 4, "ITEM", "ItemPlutonicRock", 1),
+  ChallengeItemPurchaseNumber: C("PurchaseItemNumber", 3, "COIN", "", 200),
+  ChallengeFightPit: C("BattleCompleteArena", 5, "COUPON", "", 1),
+  ChallengeEvolveMorty: C("EvolveMorty", 1, "COIN", "", 500),
+  ChallengeCraft: C("Craft", 2, "ITEM", "ItemSerum", 1),
+  ChallengeFriend: C("FriendAdd", 1, "ITEM", "ItemGreatSerum", 2),
+  ChallengePvFWin: C("BattleWinPvF", 1, "COIN", "", 250),
+  ChallengePvPComplete: C("BattleCompletePvP", 3, "COIN", "", 150),
 };
+const WEEKLY_CHALLENGES: Record<string, ChallengeDef> = {
+  ChallengeSpendGrind: C("SpendGrind", 5000, "COUPON", "", 2),
+  ChallengeSpendPremium: C("SpendPremium", 15, "COUPON", "", 3),
+  ChallengeSpendPremium40: C("SpendPremium", 40, "ITEM", "ItemGreatSerum", 2),
+  ChallengePvWMWin40: C("BattleWinPvWM", 40, "ITEM", "ItemTurbulentJuiceTube", 2),
+  ChallengePvPWin: C("BattleWinPvP", 50, "ITEM", "ItemMegaSeedSpeed", 1),
+  ChallengePvPComplete50: C("BattleCompletePvP", 50, "ITEM", "ItemHalzinger", 3),
+  ChallengeFightPitWin: C("BattleWinArena", 10, "ITEM", "ItemMegaSeedLevelUp", 3),
+  ChallengeWildMorty75: C("WildMorty", 75, "COIN", "", 1000),
+  ChallengeItemUseNumber40: C("UseItemNumber", 40, "ITEM", "ItemPurePlutonicRock", 2),
+  ChallengeLevelPlayer: C("PlayerLevelUp", 5, "COIN", "", 1000),
+};
+const DAILY_CHALLENGE_COUNT = 5;
+const WEEKLY_CHALLENGE_COUNT = 4;
 
-// Counts n towards every open challenge with this tag (capped at its target; claimed ones wait for their cooldown).
+type ChallengeSlot = { id: string; def: ChallengeDef; daily: boolean; ends: number };
+
+// The board a player has at time t: a seeded pick from each pool (the same all period, different per player).
+function challengeBoard(userId: string, t: number): ChallengeSlot[] {
+  const day = Math.floor(t / 86400);
+  const dayStart = day * 86400;
+  const weekStart = (day - ((day + 3) % 7)) * 86400; // 1970-01-01 was a Thursday; weeks start on Monday
+  const pick = (pool: Record<string, ChallengeDef>, count: number, seedKey: string, ends: number, daily: boolean): ChallengeSlot[] => {
+    let h = 2166136261;
+    for (const ch of seedKey) h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+    const next = () => { h = (Math.imul(h, 1664525) + 1013904223) >>> 0; return h / 4294967296; };
+    const keys = Object.keys(pool);
+    for (let i = keys.length - 1; i > 0; i--) { const j = Math.floor(next() * (i + 1)); [keys[i], keys[j]] = [keys[j], keys[i]]; }
+    const out: ChallengeSlot[] = [];
+    const tags = new Set<string>();
+    for (const k of keys) {
+      if (out.length >= count) break;
+      if (tags.has(pool[k].tag)) continue; // one per tag on a board
+      tags.add(pool[k].tag);
+      out.push({ id: `${k}#${seedKey.slice(0, seedKey.indexOf(":"))}`, def: pool[k], daily, ends });
+    }
+    return out;
+  };
+  return [
+    ...pick(DAILY_CHALLENGES, DAILY_CHALLENGE_COUNT, `d${day}:${userId}`, dayStart + 86400, true),
+    ...pick(WEEKLY_CHALLENGES, WEEKLY_CHALLENGE_COUNT, `w${weekStart / 86400}:${userId}`, weekStart + 7 * 86400, false),
+  ];
+}
+
+// Counts n towards every open challenge with this tag on the player's current boards (capped at its target;
+// claimed ones wait for their board to turn over).
 export async function challengeProgress(env: Env, userId: string, tag: string, n = 1): Promise<void> {
   if (n <= 0) return;
   const t = now();
-  const defs = Object.entries(MP_CHALLENGES).filter(([, c]) => c.tag === tag);
+  const defs = challengeBoard(userId, t).filter((s) => s.def.tag === tag);
   if (!defs.length) return;
   const before = (await env.DB.prepare(`SELECT challenge_id, progress, cooldown_until FROM pm_challenges WHERE user_id = ? AND challenge_id IN (${defs.map(() => "?").join(",")})`)
-    .bind(userId, ...defs.map(([id]) => id)).all<{ challenge_id: string; progress: number; cooldown_until: number }>()).results ?? [];
+    .bind(userId, ...defs.map((s) => s.id)).all<{ challenge_id: string; progress: number; cooldown_until: number }>()).results ?? [];
   const prev = new Map(before.map((r) => [r.challenge_id, r]));
   // Reaching a target tells the client (NetworkPlayerAPI's challenge_complete event).
-  const completes = defs.some(([id, c]) => {
-    const r = prev.get(id);
+  const completes = defs.some((s) => {
+    const r = prev.get(s.id);
     if (r && r.cooldown_until > t) return false;
     const was = r?.progress ?? 0;
-    return was < c.target && was + n >= c.target;
+    return was < s.def.target && was + n >= s.def.target;
   });
-  const stmts = defs.map(([id, c]) =>
+  const stmts = defs.map((s) =>
     env.DB.prepare(`INSERT INTO pm_challenges (user_id, challenge_id, progress, cooldown_until) VALUES (?, ?, MIN(?, ?), 0)
       ON CONFLICT (user_id, challenge_id) DO UPDATE SET progress = CASE WHEN cooldown_until > ? THEN progress ELSE MIN(?, progress + ?) END`)
-      .bind(userId, id, n, c.target, t, c.target, n));
+      .bind(userId, s.id, n, s.def.target, t, s.def.target, n));
   await env.DB.batch(stmts);
   if (completes) await queueEvent(env, userId, "challenge_complete", {});
 }
 
 async function challengeDicts(env: Env, userId: string): Promise<Record<string, unknown>[]> {
+  const t = now();
+  const board = challengeBoard(userId, t);
   const rows = (await env.DB.prepare("SELECT challenge_id, progress, cooldown_until FROM pm_challenges WHERE user_id = ?").bind(userId)
     .all<{ challenge_id: string; progress: number; cooldown_until: number }>()).results ?? [];
+  // Rows of boards that have turned over are dropped.
+  const stale = rows.filter((r) => !board.some((s) => s.id === r.challenge_id)).map((r) => r.challenge_id);
+  if (stale.length) await env.DB.prepare(`DELETE FROM pm_challenges WHERE user_id = ? AND challenge_id IN (${stale.map(() => "?").join(",")})`).bind(userId, ...stale).run();
   const byId = new Map(rows.map((r) => [r.challenge_id, r]));
-  const t = now();
-  return Object.entries(MP_CHALLENGES).map(([id, c]) => {
-    const r = byId.get(id);
+  return board.map((s) => {
+    const r = byId.get(s.id);
+    const c = s.def;
     const cooling = !!r && r.cooldown_until > t;
-    return { challenge_id: id, target: c.target, progress: cooling ? 0 : Math.min(c.target, r?.progress ?? 0), reward_type: c.rewardType,
-      reward_id: c.rewardId, reward_amount: c.amount, cooldown_expires: cooling ? r!.cooldown_until : 0, is_daily: 1, tag: c.tag, tag_id: "" };
+    return { challenge_id: s.id, target: c.target, progress: cooling ? 0 : Math.min(c.target, r?.progress ?? 0), reward_type: c.rewardType,
+      reward_id: c.rewardId, reward_amount: c.amount, cooldown_expires: cooling ? r!.cooldown_until : 0, is_daily: s.daily ? 1 : 0, tag: c.tag, tag_id: "",
+      end_time: new Date(s.ends * 1000).toISOString() };
   });
 }
 
@@ -2227,16 +2298,17 @@ export async function challengeList(ctx: Ctx): Promise<Response> {
 
 // POST /pm/session/challenge/claim-reward {session_id, challenge_id} -> ClaimChallengesResponse {challenge_reward
 // (another one is ready), challenge (the claimed one, now cooling down), reward (MPRewardData dict)}. eClaimChallengeError
-// FAILED when it isn't complete or is cooling down.
+// FAILED when it isn't on the player's board, isn't complete or was already claimed.
 export async function challengeClaim(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
   const id = typeof b.challenge_id === "string" ? b.challenge_id : "";
-  const c = Object.prototype.hasOwnProperty.call(MP_CHALLENGES, id) ? MP_CHALLENGES[id] : undefined;
-  if (!c) return pmError("FAILED");
   const t = now();
-  // Claiming resets it atomically, so a double tap can't claim twice.
+  const slot = challengeBoard(user.id, t).find((s) => s.id === id);
+  if (!slot) return pmError("FAILED");
+  const c = slot.def;
+  // Claiming closes it until its board turns over, atomically, so a double tap can't claim twice.
   const done = await ctx.env.DB.prepare("UPDATE pm_challenges SET progress = 0, cooldown_until = ? WHERE user_id = ? AND challenge_id = ? AND progress >= ? AND cooldown_until <= ?")
-    .bind(t + CHALLENGE_COOLDOWN_SECONDS, user.id, id, c.target, t).run();
+    .bind(slot.ends, user.id, id, c.target, t).run();
   if (!done.meta.changes) return pmError("FAILED");
   let reward: Record<string, unknown>;
   if (c.rewardType === "ITEM") {
@@ -2253,6 +2325,8 @@ export async function challengeClaim(ctx: Ctx): Promise<Response> {
     challenge: list.find((d) => d.challenge_id === id), reward,
   });
 }
+
+export const __challengeBoard = challengeBoard;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Player vs player (NetworkBattleInviteAPI). POST /session/battle-invite/create {session_id, opponent_player_id,
@@ -2454,8 +2528,9 @@ async function pvpResolve(env: Env, row: PvpRow, st: PvpState, forfeit: string |
   if (st.over) {
     await env.DB.prepare("DELETE FROM pm_pvp_battles WHERE id = ?").bind(row.id).run();
     for (const u of [a, b]) {
-      if (outcome[u] !== "RUN") await challengeProgress(env, u, "BattleCompletePvP");
-      if (outcome[u] === "WIN") await challengeProgress(env, u, "BattleWinPvP");
+      const pvf = row.type === "PvF";
+      if (outcome[u] !== "RUN") await challengeProgress(env, u, pvf ? "BattleCompletePvF" : "BattleCompletePvP");
+      if (outcome[u] === "WIN") await challengeProgress(env, u, pvf ? "BattleWinPvF" : "BattleWinPvP");
     }
   }
   const carry = st.carry ?? {};
@@ -2732,6 +2807,7 @@ export async function arenaBattle(ctx: Ctx): Promise<Response> {
   } else {
     const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?").bind(ARENA_PREMIUM_COST, user.id, ARENA_PREMIUM_COST).run();
     if (!paid.meta.changes) return pmError("NOT_ENOUGH_COUPONS");
+    await challengeProgress(ctx.env, user.id, "SpendPremium", ARENA_PREMIUM_COST);
   }
   // This player's team for others to fight, and their entry in the event.
   const team = mine.map((m) => ({ morty_id: m.morty_id, level: m.level, variant: m.variant === 1 ? "Shiny" : m.variant === 2 ? "Pulsing" : "Normal" }));
@@ -2786,6 +2862,8 @@ export async function arenaBattleOver(env: Env, userId: string, outcome: string)
   const delta = outcome === "WIN" ? ARENA_WIN : -ARENA_LOSE;
   await env.DB.prepare("UPDATE pm_arena_scores SET score = MAX(0, score + ?), updated_at = ? WHERE event_id = ? AND user_id = ?")
     .bind(delta, now(), eventId, userId).run();
+  await challengeProgress(env, userId, "BattleCompleteArena");
+  if (outcome === "WIN") await challengeProgress(env, userId, "BattleWinArena");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2832,6 +2910,7 @@ export async function buyDeckSlot(ctx: Ctx): Promise<Response> {
   const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?")
     .bind(DECK_SLOTS.cost_additional_slot, user.id, DECK_SLOTS.cost_additional_slot).run();
   if (!paid.meta.changes) return pmError("NOT_ENOUGH_COUPONS");
+  await challengeProgress(ctx.env, user.id, "SpendPremium", DECK_SLOTS.cost_additional_slot);
   await ctx.env.DB.prepare("UPDATE pm_player_slots SET decks_owned = decks_owned + 1 WHERE user_id = ?").bind(user.id).run();
   const after = await playerSlots(ctx.env, user.id);
   const u = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
@@ -2845,6 +2924,7 @@ export async function buyMortySlots(ctx: Ctx): Promise<Response> {
   const paid = await ctx.env.DB.prepare("UPDATE users SET coupons = coupons - ? WHERE id = ? AND coupons >= ?")
     .bind(MORTY_SLOTS.cost_additional_slot, user.id, MORTY_SLOTS.cost_additional_slot).run();
   if (!paid.meta.changes) return pmError("NOT_ENOUGH_COUPONS");
+  await challengeProgress(ctx.env, user.id, "SpendPremium", MORTY_SLOTS.cost_additional_slot);
   const slots = Math.min(MORTY_SLOTS.max_morty_slots, s.morty_slots + MORTY_SLOTS.increment_slot_count);
   await ctx.env.DB.prepare("UPDATE pm_player_slots SET morty_slots = ? WHERE user_id = ?").bind(slots, user.id).run();
   const u = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
