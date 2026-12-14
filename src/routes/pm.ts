@@ -940,8 +940,8 @@ export async function useItem(ctx: Ctx): Promise<Response> {
   });
 }
 
-// How long a Shiny Potion lasts. The original's duration came from the live servers; this is the port's default.
-const SHINY_POTION_SECONDS = 30 * 60;
+// How long a Shiny Potion lasts (ItemShinyPotion description; also on the item screen in gameplay footage).
+const SHINY_POTION_SECONDS = 2 * 3600; // the item's description: "Increases your chance to encounter Shiny Mortys for 2 hours."
 
 // POST /pm/session/use-shiny-potion {session_id} -> PlayerUseShinyPotionResponse {quantity, shiny_potion_active,
 // end_usage_time, shiny_potion_item_id}. eUseShinyPotionError: NOT_ENOUGH_SHINY_POTIONS, ALREADY_ACTIVE_SHINY_POTION.
