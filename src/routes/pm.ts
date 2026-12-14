@@ -370,6 +370,55 @@ export async function emoteP2p(ctx: Ctx): Promise<Response> {
   return json({});
 }
 
+// POST /pm/session/player-flag {session_id, player_id, opponent_type}: the report button (NetworkSessionAPI.
+// ReportProfanity). Port: the report is filed as a GitHub issue on GITHUB_REPORTS_REPO (labels "player-report") when
+// the GITHUB_REPORTS_TOKEN secret is set; it's always kept in pm_player_reports. One report per player a day; the
+// answer is always {} (fire-and-forget, as the original).
+export async function playerFlag(ctx: Ctx): Promise<Response> {
+  const { user, b } = await requireSession(ctx);
+  const target = typeof b.player_id === "string" ? b.player_id.slice(0, 64) : "";
+  const type = typeof b.opponent_type === "string" || typeof b.opponent_type === "number" ? String(b.opponent_type).slice(0, 16) : "USER";
+  if (!target || target === user.id) return json({});
+  const reported = await ctx.env.DB.prepare("SELECT id, username FROM users WHERE id = ?").bind(target).first<{ id: string; username: string }>();
+  if (!reported) return json({});
+  const day = Math.floor(now() / 86400);
+  const ins = await ctx.env.DB.prepare(`INSERT INTO pm_player_reports (reporter_id, reported_id, reported_name, opponent_type, day, created_at)
+    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (reporter_id, reported_id, day) DO NOTHING`)
+    .bind(user.id, reported.id, reported.username, type, day, now()).run();
+  if (!ins.meta?.changes) return json({});
+  const token = ctx.env.GITHUB_REPORTS_TOKEN;
+  const repo = ctx.env.GITHUB_REPORTS_REPO;
+  if (!token || !repo) return json({});
+  const code = (v: string) => "`" + v.replace(/`/g, "'") + "`";
+  const body = [
+    "A player was reported from the game (user box / battle report button).",
+    "",
+    `- Reported player: ${code(reported.username)} (id ${code(reported.id)})`,
+    `- Opponent type: ${code(type)}`,
+    `- Reported by: ${code(user.username)} (id ${code(user.id)})`,
+    `- Time: ${new Date(now() * 1000).toISOString()}`,
+  ].join("\n");
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/issues`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+        "user-agent": "pocket-mortys-re-online",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ title: `Player report: ${reported.username}`, body, labels: ["player-report"] }),
+    });
+    if (res.ok) {
+      const issue = (await res.json()) as { html_url?: string };
+      if (issue.html_url) await ctx.env.DB.prepare("UPDATE pm_player_reports SET issue_url = ? WHERE reporter_id = ? AND reported_id = ? AND day = ?")
+        .bind(issue.html_url, user.id, reported.id, day).run();
+    }
+  } catch { /* kept in pm_player_reports */ }
+  return json({});
+}
+
 // Bot trainers per world room (port design; the original's bots and their walking paths came from its servers).
 // Up to BOT_MAX on walked tiles away from players and other nodes, with a name, an avatar, a level near the player
 // who was there when it appeared, and a team of 1-3 Mortys (species fixed; levels set at the battle's start).

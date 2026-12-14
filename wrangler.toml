@@ -15,3 +15,5 @@ SESSION_TTL = "2592000"
 ARENA_ENERGY_MAX = "5"
 # Minutes to regain one arena energy point.
 ARENA_ENERGY_REGEN_MINUTES = "30"
+# Where player reports are filed as issues (needs the GITHUB_REPORTS_TOKEN secret).
+GITHUB_REPORTS_REPO = "molnarnoah/Pocket-Mortys-RE-Online"

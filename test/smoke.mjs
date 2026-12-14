@@ -427,6 +427,11 @@ assert.equal(em[0].data.player_id, uid);
 assert.equal((await post("/pm/session/battle/events", { session_id: sid })).events.filter((e) => e.event === "emote_room").length, 0);
 // friends: search, request, accept, list (online), remove
 const uid2 = sqlite.prepare("SELECT user_id FROM pm_sessions WHERE session_id = ?").get(sid2).user_id;
+// player reports: kept once a day per player (no GitHub token in the test, so no issue)
+assert.deepEqual(await post("/pm/session/player-flag", { session_id: sid, player_id: uid2, opponent_type: "USER" }), { status: 200 });
+await post("/pm/session/player-flag", { session_id: sid, player_id: uid2, opponent_type: "USER" });
+await post("/pm/session/player-flag", { session_id: sid, player_id: uid });
+assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM pm_player_reports").get().n, 1);
 const name2 = sqlite.prepare("SELECT username FROM users WHERE id = ?").get(uid2).username;
 assert.equal((await post("/pm/session/friend/search", { session_id: sid, username: "" })).error.code, "QUERY_INVALID");
 assert.equal((await post("/pm/session/friend/search", { session_id: sid, username: "nobody_here_123" })).error.code, "FAILED");

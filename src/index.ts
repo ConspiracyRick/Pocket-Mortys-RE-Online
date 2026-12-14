@@ -96,6 +96,7 @@ const routes: [string, string, Handler][] = [
   ["POST", "/pm/session/battle-custom-battle", pm.battleCustom],
   ["POST", "/pm/session/emote/room", pm.emoteRoom],
   ["POST", "/pm/session/emote/p2p", pm.emoteP2p],
+  ["POST", "/pm/session/player-flag", pm.playerFlag],
   ["POST", "/pm/session/friend/list", pm.friendList],
   ["POST", "/pm/session/friend/search", pm.friendSearch],
   ["POST", "/pm/session/friend/request", pm.friendRequest],

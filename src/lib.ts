@@ -5,6 +5,10 @@ export interface Env {
   SESSION_TTL: string;
   ARENA_ENERGY_MAX: string;
   ARENA_ENERGY_REGEN_MINUTES: string;
+  // Player reports become GitHub issues: a fine-grained token with Issues read/write on the repository (a Worker
+  // secret, set by the deploy workflow from the repository secret GH_REPORTS_TOKEN) and "owner/repo".
+  GITHUB_REPORTS_TOKEN?: string;
+  GITHUB_REPORTS_REPO?: string;
 }
 
 export interface User {
