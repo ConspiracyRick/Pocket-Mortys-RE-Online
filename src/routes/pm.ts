@@ -2706,6 +2706,8 @@ export async function dimensionFtueCheck(ctx: Ctx): Promise<Response> {
 
 // POST /pm/session/dimensions/dispense-dimension-ftue-rewards {session_id, dimension_id}
 //   -> PlayerDispenseFTUERewardsResponse {rewards: [{type, id, amount, player_avatar_id}]}; an empty list after the first time.
+const AVATAR_DUPLICATE_COINS = 500;
+
 export async function dimensionFtueDispense(ctx: Ctx): Promise<Response> {
   const { user, b } = await requireSession(ctx);
   const dim = dimensionIdOf(b);
@@ -2714,7 +2716,14 @@ export async function dimensionFtueDispense(ctx: Ctx): Promise<Response> {
     .bind(user.id, dim, now()).run();
   const avatar = DIMENSION_FTUE_AVATARS[dim];
   if (!first.meta.changes || !avatar) return json({ rewards: [] });
-  await ctx.env.DB.prepare("INSERT OR IGNORE INTO pm_owned_avatars (user_id, avatar_id, created_at) VALUES (?, ?, ?)").bind(user.id, avatar, now()).run();
+  const added = await ctx.env.DB.prepare("INSERT OR IGNORE INTO pm_owned_avatars (user_id, avatar_id, created_at) VALUES (?, ?, ?)").bind(user.id, avatar, now()).run();
+  if (!added.meta.changes) {
+    // Already owned: 500 coins instead ("You already own the ... avatar! You received 500 Flurbos instead.", as a
+    // challenge reward shows it in Paindex24's Anime video); MPRewardData reads it from the reward's substitute.
+    await ctx.env.DB.prepare("UPDATE users SET coins = coins + ? WHERE id = ?").bind(AVATAR_DUPLICATE_COINS, user.id).run();
+    return json({ rewards: [{ id: avatar, amount: 1, type: "AVATAR", player_avatar_id: avatar,
+      substitute: { type: "COIN", amount: AVATAR_DUPLICATE_COINS, amount_received: AVATAR_DUPLICATE_COINS } }] });
+  }
   return json({ rewards: [{ id: avatar, amount: 1, type: "AVATAR", player_avatar_id: avatar }] });
 }
 

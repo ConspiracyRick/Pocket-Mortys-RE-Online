@@ -91,3 +91,14 @@ Tuberculosis Morty L81 (exotic, Scissors; Effete Charm) + E. Coli Morty L80 (com
 Bubonic Plague Morty L80 (exotic, Scissors). Then the all-access park pass and "You received the Dr. Xenon Bloom
 avatar." The disease Mortys reuse other Mortys' sprites (Flu, default Morty, Hobo, Shadow, Blob, Pale) - CUSTOM_BATTLES
 in pm.ts. Immunization is in no Morty's move list (server-side moves); the port uses the stand-ins' own moves.
+
+## More gameplay videos, checked 2026-12-14
+- BUCHONA, Froopyland (Spanish, 12 min): the Froopyland quest (Beth the Destroyer looking for Tommy, the wristband
+  scanner, "Froopy Data 0/4" points with SCAN / STAB choices, the Froopy creature's "kneel before King Tommy"); the
+  teleporter's minimum player level is 15; wild Hatchling (common), Pterodactyl (exotic) and Apeborg (epic, added).
+- Paindex24, Anime Dimension (Spanish channel, English game, 24 min): the Anime quest end to end - matches
+  AnimeFTUEManager (Elle's Dragon's Tear, the citizen, Frank's note, "You received the Frank avatar"). The
+  dimension picker shows the unlock levels 5 / 15 / 30 / 5. Wild exotics at L49 incl. Pill Bug (added). A challenge
+  reward of an avatar already owned paid 500 Flurbos instead (now the dimension FTUE rewards do the same).
+- KobesMind, "Froopy Land new Mortys" (English, 11 min): Plumbubo Prime 51b in multiplayer, not the Froopyland
+  dimension; Club Rick sells avatars for 10 Club Rick Credits and Morty Chips for 500 coins.
