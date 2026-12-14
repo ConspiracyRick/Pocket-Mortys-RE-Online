@@ -670,6 +670,28 @@ const MP_SHOP: Record<string, { storeLevel: number; cost: number; premiumCost: n
 };
 const MP_ITEM_LIMIT = 10; // MPItemDefs.kMaxIndividualItemCountInBag (the client refuses an 11th too)
 
+// What an item is worth when it doesn't fit in the bag: its mpdata ItemInfo cost (v2.40.2). Gameplay footage shows
+// "Your bag has no space for another Serum. You received 250 Flurbos instead." (Great Serum 500, Sensational Serum
+// 1000, Mega Seeds 800, parts 200): the overflow is paid out at full cost, as the reward's COIN substitute.
+const MP_ITEM_VALUE: Record<string, number> = {"ItemMortyChip": 500, "ItemSerum": 250, "ItemGreatSerum": 500, "ItemSensationalSerum": 1000, "ItemPureSerum": 1500, "ItemEasterEgg": 300, "ItemPumpkin": 300, "ItemHalzinger": 650, "ItemPureHalzinger": 1800, "ItemPoisonCure": 500, "ItemParalysisCure": 500, "ItemFullRecover": 2000, "ItemPlutonicRock": 200, "ItemPurePlutonicRock": 800, "ItemMrMeeseek": 800, "ItemMegaSeedAttack": 800, "ItemMegaSeedDefence": 800, "ItemMegaSeedSpeed": 800, "ItemMegaSeedLevelUp": 800, "ItemSpicyBBQPizza": 1900, "ItemBreakfastMedley": 1900, "ItemToxicBundle": 800, "ItemBattery": 200, "ItemSuperchargedBattery": 200, "ItemFleeb": 200, "ItemPureFleeb": 500, "ItemBacteriaCell": 200, "ItemMutantBacteriaCell": 500, "ItemCircuitBoard": 200, "ItemDarkEnergyBall": 200, "ItemTinCan": 200, "ItemCable": 200, "ItemTurbulentJuiceTube": 200, "ItemBBQSauce": 200, "ItemJalapeno": 200, "ItemPizzaSlice": 200, "ItemChickenBiscuit": 200, "ItemIcedCoffee": 200, "ItemBreakfastBurger": 200, "ItemBenzene": 200, "ItemAcetaldehyde": 200, "ItemFormaldehyde": 200, "ItemBigTube": 200, "ItemTrafficCone": 200, "ItemRocketFuel": 200, "ItemVapeIncineratingRocket": 800};
+
+// Adds up to `amount` of an item (capped at the bag limit) and pays the rest out in coins. Returns the ITEM reward
+// dict; when something didn't fit it carries substitute {type COIN, amount_received}, which MPRewardData turns into
+// MP_REWARD_TYPE_ITEM_MAX_COINS.
+async function grantItem(env: Env, userId: string, itemId: string, amount: number): Promise<Record<string, unknown>> {
+  const have = (await env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?").bind(userId, itemId).first<{ quantity: number }>())?.quantity ?? 0;
+  const got = Math.max(0, Math.min(amount, MP_ITEM_LIMIT - have));
+  if (got > 0) await env.DB.prepare(`INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, ?)
+    ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = quantity + ?`).bind(userId, itemId, got, got).run();
+  const reward: Record<string, unknown> = { type: "ITEM", id: itemId, item_id: itemId, amount, amount_received: got, quantity: have + got };
+  const coins = (amount - got) * (MP_ITEM_VALUE[itemId] ?? 0);
+  if (coins > 0) {
+    await env.DB.prepare("UPDATE users SET coins = coins + ? WHERE id = ?").bind(coins, userId).run();
+    reward.substitute = { type: "COIN", amount: coins, amount_received: coins };
+  }
+  return reward;
+}
+
 async function ownedItems(env: Env, userId: string): Promise<{ item_id: string; quantity: number }[]> {
   const rows = await env.DB.prepare("SELECT item_id, quantity FROM pm_items WHERE user_id = ? AND quantity > 0 ORDER BY item_id")
     .bind(userId).all<{ item_id: string; quantity: number }>();
@@ -1208,15 +1230,8 @@ export async function gachaPull(ctx: Ctx): Promise<Response> {
       });
     }
   }
-  for (const [item, n] of Object.entries(itemGains)) {
-    stmts.push(ctx.env.DB.prepare(`INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, ?)
-      ON CONFLICT(user_id, item_id) DO UPDATE SET quantity = quantity + excluded.quantity`).bind(user.id, item, n));
-  }
   if (stmts.length) await ctx.env.DB.batch(stmts);
-  for (const [item, n] of Object.entries(itemGains)) {
-    const row = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?").bind(user.id, item).first<{ quantity: number }>();
-    result.push({ type: "ITEM", item_id: item, amount: n, amount_received: n, quantity: row?.quantity ?? n });
-  }
+  for (const [item, n] of Object.entries(itemGains)) result.push(await grantItem(ctx.env, user.id, item, n));
   const after = await ctx.env.DB.prepare("SELECT coupons FROM users WHERE id = ?").bind(user.id).first<{ coupons: number }>();
   return json({ coupons: after?.coupons ?? 0, result });
 }
@@ -2225,11 +2240,7 @@ export async function challengeClaim(ctx: Ctx): Promise<Response> {
   if (!done.meta.changes) return pmError("FAILED");
   let reward: Record<string, unknown>;
   if (c.rewardType === "ITEM") {
-    const have = await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?").bind(user.id, c.rewardId).first<{ quantity: number }>();
-    const got = Math.max(0, Math.min(c.amount, MP_ITEM_LIMIT - (have?.quantity ?? 0)));
-    if (got > 0) await ctx.env.DB.prepare(`INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, ?)
-      ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = quantity + ?`).bind(user.id, c.rewardId, got, got).run();
-    reward = { type: "ITEM", item_id: c.rewardId, amount: c.amount, amount_received: got, quantity: (have?.quantity ?? 0) + got };
+    reward = await grantItem(ctx.env, user.id, c.rewardId, c.amount);
   } else {
     const col = c.rewardType === "COIN" ? "coins" : "coupons";
     await ctx.env.DB.prepare(`UPDATE users SET ${col} = ${col} + ? WHERE id = ?`).bind(c.amount, user.id).run();
@@ -2697,12 +2708,7 @@ export async function arenaClaim(ctx: Ctx): Promise<Response> {
       await ctx.env.DB.prepare("UPDATE users SET coins = coins + ? WHERE id = ?").bind(r.base_quantity, user.id).run();
       result.push({ type: "COIN", id: "", amount: r.base_quantity, amount_received: r.base_quantity });
     } else if (r.base_type === "ITEM" && r.base_parameters?.ids?.[0]) {
-      const item = r.base_parameters.ids[0];
-      const have = (await ctx.env.DB.prepare("SELECT quantity FROM pm_items WHERE user_id = ? AND item_id = ?").bind(user.id, item).first<{ quantity: number }>())?.quantity ?? 0;
-      const got = Math.max(0, Math.min(r.base_quantity, MP_ITEM_LIMIT - have));
-      if (got > 0) await ctx.env.DB.prepare(
-        `INSERT INTO pm_items (user_id, item_id, quantity) VALUES (?, ?, ?) ON CONFLICT (user_id, item_id) DO UPDATE SET quantity = quantity + ?`).bind(user.id, item, got, got).run();
-      result.push({ type: "ITEM", id: item, item_id: item, amount: r.base_quantity, amount_received: got, quantity: have + got });
+      result.push(await grantItem(ctx.env, user.id, r.base_parameters.ids[0], r.base_quantity));
     }
   }
   return json({ result });
